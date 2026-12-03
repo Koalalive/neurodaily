@@ -542,7 +542,7 @@ def index_saved_report(result: DigestResult) -> None:
         logging.getLogger(__name__).exception("Could not index the saved report")
 
 
-def save_report(result: DigestResult, output_path: str) -> str:
+def save_report(result: DigestResult, output_path: str, *, interim: bool = False) -> str:
     """Persist rendered HTML. Returns path."""
     from .render import render_html
     # A deduplicated (skipped) run has no content; don't overwrite an existing report.
@@ -573,7 +573,9 @@ def save_report(result: DigestResult, output_path: str) -> str:
     # attach the (relative) report path to the history record for re-opening
     if result.history_id:
         rel = os.path.basename(output_path)
-        hist.set_report_path(result.history_id, rel)
+        hist.set_report_path(result.history_id, rel, revision=result.report_revision, enriching=interim)
+    if interim:
+        return output_path
     stem, _ = os.path.splitext(output_path)
     formats = []
     try:

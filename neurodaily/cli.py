@@ -34,17 +34,50 @@ def _ensure_imports():
 # ---------------------------------------------------------------------------
 # run
 # ---------------------------------------------------------------------------
+def _measure_stage(timings, name, operation, *args, **kwargs):
+    started = time.monotonic()
+    try:
+        return operation(*args, **kwargs)
+    finally:
+        timings[name] = round(time.monotonic() - started, 3)
+
+
+def _enrich_report(result, timings):
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    from . import ai_summary, research_activity, topic_map
+
+    def summarize(report):
+        settings = ai_summary.load_cfg()
+        summaries = ai_summary.generate_all(report, settings)
+        if summaries:
+            report.ai_summary_meta = {"model": settings.get("model", ""), "languages": sorted(summaries)}
+
+    stages = {"ai": summarize, "geolocation": research_activity.enrich_geography, "topics": topic_map.enrich_topics}
+    with ThreadPoolExecutor(max_workers=len(stages), thread_name_prefix="nd-enrich") as pool:
+        futures = {pool.submit(_measure_stage, timings, stage, action, result): stage for stage, action in stages.items()}
+        for future in as_completed(futures):
+            try:
+                future.result()
+            except Exception as exc:
+                print(f"[neurodaily] ! {futures[future]} unavailable ({type(exc).__name__})", file=sys.stderr)
+
+
 def cmd_run(args) -> int:
+    from datetime import datetime
+
+    from . import history
     from .digest import index_saved_report, run, save_report
     from .config import Config as C
     cfg = C.load(args.config)
+    timings = {}
     print(f"[neurodaily] loading config: profile={cfg.profile}")
     if getattr(args, "lang", None):
         cfg.scheduled.setdefault("on_this_day", {})["lang"] = args.lang
     if not getattr(args, "demo", False) and os.environ.get("NEURODAILY_NO_METRICS") != "1":
         try:
             from .journal_metrics import ensure_fresh
-            _mr = ensure_fresh([j.name for j in cfg.journals])
+            _mr = _measure_stage(timings, "metrics", ensure_fresh, [j.name for j in cfg.journals])
             if _mr:
                 print(f"[neurodaily] journal metrics refreshed: {_mr}")
         except Exception as e:
@@ -57,43 +90,34 @@ def cmd_run(args) -> int:
         _mode = getattr(args, "mode", "auto")
         if _mode == "auto":
             _mode = os.environ.get("NEURODAILY_MODE", "manual")
-        result = run(cfg, check_duplicate=True, record=True, force=not args.dedupe,
-                     mode=_mode)
-        try:
-            from . import ai_summary as _ai
-            if not result.skipped:
-                summaries = _ai.generate_all(result, _ai.load_cfg())
-                if summaries:
-                    result.ai_summary_meta = {"model": _ai.load_cfg().get("model", ""),
-                                              "languages": sorted(summaries)}
-                    print(f"[neurodaily] ✦ AI summary generated: {', '.join(sorted(summaries))}")
-        except Exception as e:
-            print(f"[neurodaily] ! AI summary skipped: {e}")
-        try:
-            from .research_activity import enrich_geography
-            enrich_geography(result)
-        except Exception:
-            print("[neurodaily] ! AI geography unavailable; the map will use source metadata.")
-        try:
-            from .topic_map import enrich_topics
-            if enrich_topics(result):
-                print("[neurodaily] ◌ LDA+t-SNE topic map generated")
-        except Exception as e:
-            print(f"[neurodaily] ! topic map skipped: {e}")
-    # default filename from config
-    from datetime import datetime
+        result = _measure_stage(timings, "search", run, cfg, check_duplicate=True, record=True,
+                                force=not args.dedupe, mode=_mode)
+        if result.skipped:
+            print(f"[neurodaily] ⏭ skipped (duplicate) — no report overwritten. Reason: {result.skipped_reason}")
+            print("    use --force to re-run, or --dedupe to honor same-day de-dup")
+            return 0
+
     fmt = cfg.output.get("filename_format") or "neurodaily_%Y-%m-%d.html"
     default_name = datetime.now().strftime(fmt)
     outdir = cfg.output_dir()
     out_path = args.output or os.path.join(outdir, default_name)
-    path = save_report(result, out_path)
-    if not getattr(args, "demo", False):
-        index_saved_report(result)
-    if result.skipped:
-        print(f"[neurodaily] ⏭ skipped (duplicate) — no report overwritten. "
-              f"Reason: {result.skipped_reason}")
-        print(f"    use --force to re-run, or --dedupe to honor same-day de-dup")
-        return 0
+    if getattr(args, "demo", False):
+        path = save_report(result, out_path)
+    else:
+        if _mode == "daily":
+            _measure_stage(timings, "first_report", save_report, result, out_path, interim=True)
+            if result.history_id:
+                history.save_stage_seconds(result.history_id, timings)
+            print(f"[neurodaily] first report ready → {out_path}", flush=True)
+            result.report_revision += 1
+        try:
+            _enrich_report(result, timings)
+            path = _measure_stage(timings, "final_report", save_report, result, out_path)
+        finally:
+            if result.history_id:
+                history.end_report_enrichment(result.history_id)
+                history.save_stage_seconds(result.history_id, timings)
+        _measure_stage(timings, "index", index_saved_report, result)
     print(f"[neurodaily] ✓ wrote {len(result.items)} items → {path}")
     for h in result.health:
         status = h.get("status", "ok" if h["ok"] else "failed")
@@ -105,11 +129,14 @@ def cmd_run(args) -> int:
     if not getattr(args, "demo", False):
         try:
             from .delivery import deliver_report
-            outcomes = deliver_report(result, path)
+            outcomes = _measure_stage(timings, "delivery", deliver_report, result, path)
             if outcomes:
                 print(f"[neurodaily] delivery: {outcomes}")
         except Exception as e:
             print(f"[neurodaily] ! delivery failed: {e}")
+        if result.history_id:
+            history.save_stage_seconds(result.history_id, timings)
+        print("[neurodaily] stage seconds: " + json.dumps(timings, sort_keys=True))
     try:
         from .onthisday import should_notify as _should_notify, is_enabled as _otd_enabled, day_label
         from .notify import notify_on_this_day

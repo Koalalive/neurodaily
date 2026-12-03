@@ -42,20 +42,13 @@ function detail(label, open = false) {
   return node;
 }
 
-let recentReport;
-
-function readReportCards(id) {
-  if (recentReport?.id === id) return recentReport.cards;
-  const cards = fetch(`/history/${id}/report`, {cache: 'no-store'}).then(async response => {
-    if (!response.ok) throw new Error('Report unavailable');
-    const template = document.createElement('template');
-    template.innerHTML = await response.text();
-    return new Map(Array.from(template.content.querySelectorAll('[data-report-record]'),
-      marker => [marker.dataset.reportRecord, marker.closest('details.card')]));
-  });
-  recentReport = {id, cards};
-  cards.catch(() => { if (recentReport?.cards === cards) recentReport = undefined; });
-  return cards;
+async function readReportCard(id, key) {
+  const response = await fetch(`/api/history/${id}/records/${key}`, {cache: 'no-store'});
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error('Report card unavailable');
+  const template = document.createElement('template');
+  template.innerHTML = await response.text();
+  return template.content.querySelector('details.card');
 }
 
 function copyReportText(node) {
@@ -102,7 +95,7 @@ function recordDisclosure(row) {
     if (!disclosure.open || !fromReport || loaded) return;
     loaded = true;
     try {
-      const card = (await readReportCards(id)).get(key);
+      const card = await readReportCard(id, key);
       if (!card) return;
       const metadata = Array.from(card.querySelectorAll('summary .meta > *'), node => node.textContent.trim());
       const body = card.querySelectorAll('.card-body > .summary, .card-body > .byline, .card-body > .evidence');

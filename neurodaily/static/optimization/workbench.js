@@ -1,5 +1,5 @@
 import {t} from './workbench-copy.js?v=5';
-import {categories, element, evidenceCategory, refreshRecordLabels, renderEvidence, renderPlan, renderReview, renderTrialDiagnostics} from './workbench-render.js?v=6';
+import {categories, element, evidenceCategory, refreshRecordLabels, renderEvidence, renderPlan, renderReview, renderTrialDiagnostics} from './workbench-render.js?v=7';
 
 const api = '/api/optimization';
 const workbench = document.getElementById('optimization-workbench');

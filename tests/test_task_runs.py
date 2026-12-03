@@ -1,9 +1,11 @@
 import os
 import tempfile
 import unittest
+import zlib
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
+from io import StringIO
 from pathlib import Path
 from threading import Event
 from unittest import mock
@@ -35,6 +37,70 @@ class SearchTaskTests(unittest.TestCase):
         self.hooks = stack.enter_context(mock.patch("neurodaily.webhooks.load_cfg", return_value={}))
         self.digest = stack.enter_context(mock.patch("neurodaily.webapp.run_digest", return_value=self.result))
         self.client = TestClient(create_app(self.config_path))
+
+    def test_history_skips_checkpoints_and_loads_both_storage_formats(self):
+        run_id = self.client.post("/api/run?force=1").json()["task_id"]
+        with closing(history._connect()) as conn, conn:
+            encoded = conn.execute("SELECT checkpoint FROM search_history WHERE id=?", (run_id,)).fetchone()[0]
+            self.assertIsInstance(encoded, bytes)
+            raw = zlib.decompress(encoded)
+            self.assertLess(len(encoded), len(raw))
+            self.assertEqual(len(task_runs.load_result(run_id).items), len(self.result.items))
+            conn.execute("UPDATE search_history SET checkpoint=? WHERE id=?", (raw.decode("utf-8"), run_id))
+        self.assertEqual(len(task_runs.load_result(run_id).items), len(self.result.items))
+        row = history.list_runs(limit=1, profile=self.cfg.profile)[0]
+        self.assertNotIn("checkpoint", row)
+        self.assertNotIn("snapshot", row)
+        self.assertTrue(row["has_snapshot"])
+
+    def test_daily_cli_publishes_before_enrichment_and_delivers_only_final_report(self):
+        from neurodaily import cli
+        from neurodaily.digest import snapshot
+
+        entered, release = Event(), Event()
+        path = self.folder / "daily-cli.html"
+        result = self.result
+
+        def search(cfg, **_kwargs):
+            result.config = cfg
+            stamp = datetime.now().isoformat()
+            result.history_id = history.record_run("daily-fixture", cfg.profile, "completed", stamp, stamp,
+                                                   snapshot=snapshot(result, "daily"))
+            return result
+
+        def summarize(report, *_args, **_kwargs):
+            entered.set()
+            if not release.wait(10):
+                raise AssertionError("test did not release the blocked summary")
+            report.ai_summaries = {"zh": "Final fixture summary"}
+            return report.ai_summaries
+
+        with (mock.patch("neurodaily.digest.run", side_effect=search),
+              mock.patch("neurodaily.ai_summary.generate_all", side_effect=summarize),
+              mock.patch("neurodaily.research_activity.enrich_geography", return_value=False),
+              mock.patch("neurodaily.topic_map.enrich_topics", side_effect=RuntimeError("fixture enrichment failure")),
+              mock.patch("neurodaily.notify.notify_on_this_day"),
+              mock.patch("neurodaily.delivery.deliver_report", return_value=[]) as delivery,
+              redirect_stdout(StringIO()), redirect_stderr(StringIO()), ThreadPoolExecutor(max_workers=1) as executor):
+            run = executor.submit(cli.main, ["--config", self.config_path, "run", "--mode", "daily",
+                                             "--output", str(path), "--no-open"])
+            try:
+                self.assertTrue(entered.wait(10))
+                self.assertTrue(path.is_file())
+                self.assertNotIn("Final fixture summary", path.read_text())
+                first = self.client.get(f"/api/history/{result.history_id}?summary=1").json()
+                self.assertEqual((first["status"], first["report_revision"]), ("running", 1))
+                self.assertEqual(self.client.get("/api/ui/reports?after=0").json()["reports"], [first])
+                delivery.assert_not_called()
+            finally:
+                release.set()
+            self.assertEqual(run.result(15), 0)
+            delivery.assert_called_once_with(result, str(path))
+        self.assertIn("Final fixture summary", path.read_text())
+        final = self.client.get(f"/api/history/{result.history_id}?summary=1").json()
+        self.assertEqual((final["status"], final["report_revision"]), ("completed", 2))
+        timings = history.get_run(result.history_id)["stage_seconds"]
+        self.assertTrue({"search", "first_report", "ai", "geolocation", "topics", "final_report", "delivery"} <= timings.keys())
 
     def test_report_is_available_during_ai_and_exclusion_survives_app_restart(self):
         entered, release = Event(), Event()

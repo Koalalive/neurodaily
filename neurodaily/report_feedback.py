@@ -8,12 +8,13 @@ import re
 
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
-from starlette.responses import JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse
 
 from . import history
 from .records import record_ids
+from .report_pages import PAGE_SIZE, SECTIONS, read_report
 
-ASSET_URL = "/static/report/feedback.js?v=2"
+ASSET_URL = "/static/report/feedback.js?v=3"
 _RUN_META = re.compile(r'<meta name="nd-report-run-id" content="([1-9][0-9]{0,17})">')
 _KINDS = {"paper", "trial", "news", "policy", "funding", "drug", "device", "conference"}
 
@@ -55,7 +56,7 @@ def _formal_report(run_id: int, profile: str) -> dict | None:
     return row
 
 
-def attach_controls(html: str, path: Path, profile: str) -> tuple[str, bool]:
+def attach_controls(html: str, path: Path, profile: str, *, compact=None) -> tuple[str, bool]:
     """Add local application code only when the file matches formal history."""
     meta = _RUN_META.search(html)
     if not meta or not (row := _formal_report(int(meta[1]), profile)):
@@ -63,7 +64,11 @@ def attach_controls(html: str, path: Path, profile: str) -> tuple[str, bool]:
     task_path = (row.get("task") or {}).get("report_file")
     if path.name != row["report_path"] or (task_path and Path(task_path).resolve() != path.resolve()):
         return html, False
-    controls = (f'<div id="nd-report-feedback" data-run-id="{int(meta[1])}" hidden></div>'
+    if compact is not None:
+        html = compact(int(meta[1]))
+    revision = row["report_revision"] or 1
+    enriching = ' data-enriching="true"' if row["report_enriching"] and not row.get("task") else ""
+    controls = (f'<div id="nd-report-feedback" data-run-id="{int(meta[1])}" data-revision="{revision}"{enriching} hidden></div>'
                 f'<script src="{ASSET_URL}" defer></script>')
     if "</body>" not in html:
         return html, False
@@ -128,6 +133,48 @@ def router(optimizer):
 
     def unavailable():
         return JSONResponse({"error": "Report evidence not found"}, status_code=404)
+
+    def saved_report(run_id):
+        _, config = optimizer.current()
+        row = _formal_report(run_id, config.profile)
+        if row is None:
+            return None
+        name = row["report_path"]
+        if Path(name).name != name:
+            return None
+        task_path = (row.get("task") or {}).get("report_file")
+        path = Path(task_path) if task_path else Path(config.output_dir(), name)
+        if path.name != name:
+            return None
+        try:
+            report = read_report(path)
+        except OSError:
+            return None
+        meta = _RUN_META.search(report.html)
+        return report if meta and int(meta[1]) == run_id else None
+
+    @api.get("/{run_id}/records")
+    def report_record_page(run_id: int, section: str, offset: int = Query(0, ge=0, le=2**31-1)):
+        from .report_security import protect_record_markup
+
+        report = saved_report(run_id) if section in SECTIONS else None
+        if report is None:
+            return unavailable()
+        cards = report.sections.get(section, [])
+        page = cards[offset:offset + PAGE_SIZE]
+        return JSONResponse({"html": protect_record_markup(report.render_cards(page)),
+                             "next_offset": min(offset + len(page), len(cards)), "total": len(cards)},
+                            headers={"Cache-Control": "no-store"})
+
+    @api.get("/{run_id}/records/{key}")
+    def report_record(run_id: int, key: str):
+        from .report_security import protect_record_markup
+
+        if re.fullmatch(r"[0-9a-f]{64}", key) and (report := saved_report(run_id)) and (card := report.records.get(key)):
+            return HTMLResponse(protect_record_markup(report.render_cards([card])),
+                                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+                                         "Content-Security-Policy": "default-src 'none'; base-uri 'none'; form-action 'none'"})
+        return unavailable()
 
     @api.get("/{run_id}/agent-context")
     def fetch_agent_context(run_id: int, source: str | None = Query(None, min_length=1, max_length=160),

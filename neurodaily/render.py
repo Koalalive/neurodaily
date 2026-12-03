@@ -221,6 +221,7 @@ def _inject_on_this_day(html: str, result: DigestResult) -> str:
     return section + html
 
 
+_GRAPH_PAGE_HOOK = "  document.addEventListener('nd-report-records',function(event){event.detail.forEach(addMenu);});\n"
 _GRAPH_JS = r"""
 <style>
 .card .graph-menu{margin-top:6px;font-size:.78rem}
@@ -282,7 +283,7 @@ _GRAPH_JS = r"""
   else run();
 })();
 </script>
-"""
+""".replace("  if(document.readyState", _GRAPH_PAGE_HOOK + "  if(document.readyState", 1)
 
 
 def _inject_graph_links(html: str) -> str:

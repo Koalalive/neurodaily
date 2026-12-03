@@ -62,8 +62,8 @@ def historical_attribution(profile, run_id=None):
     from .report_feedback import workbench_record
 
     if run_id is None:
-        runs = recent_history(profile)
-        run = runs[0] if runs else None
+        entry = next((row for row in history.list_runs(limit=10, profile=profile) if row["has_snapshot"]), None)
+        run = history.get_run(entry["id"]) if entry else None
     else:
         run = history.get_run(run_id)
         if not run or run["profile"] != profile or not run.get("snapshot"):

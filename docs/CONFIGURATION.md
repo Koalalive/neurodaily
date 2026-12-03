@@ -351,6 +351,8 @@ neurodaily config describe
 
 论文窗口在抓取后统一过滤；无日期的论文保留（宁可多推，不静默丢）。
 
+通过 `neurodaily run --mode daily` 执行的定时任务会先保存基础日报，再并行生成摘要、地图定位和主题分析，最后更新同一份 HTML 并投递。任务日志和历史 API 的 `stage_seconds` 字段记录各阶段耗时。
+
 ## 10. Web 设置页（推送 + 一键检索）
 
 `/settings` 除主配置外新增「推送设置」：

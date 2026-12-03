@@ -175,14 +175,21 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
         html, headers = protect_report(html, language, feedback=feedback)
         return HTMLResponse(html, headers=headers)
 
-    def _report(path, ui, *, settings_link=False):
+    def _report(path, ui, *, settings_link=False, full=False):
         from .render import refresh_saved_research_map
         from .report_feedback import attach_controls
+        from .report_pages import read_report
 
         path = Path(path)
         cfg = _cfg()
         report_language = cfg.output.get("report_language") or "zh"
-        html = path.read_text(encoding="utf-8", errors="replace")
+        if full:
+            html = path.read_text(encoding="utf-8", errors="replace")
+            html, feedback = attach_controls(html, path, cfg.profile)
+        else:
+            saved = read_report(path)
+            html, feedback = attach_controls(saved.html, path, cfg.profile,
+                                             compact=lambda run_id: saved.initial(run_id, report_language))
         if ui:
             if 'name="nd-report-date"' not in html:
                 date = _saved_report_date(path, html)
@@ -191,7 +198,6 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
             html = refresh_saved_research_map(html, report_language)
         if settings_link:
             html = html.replace("</body>", DASHBOARD_SETTINGS_LINK + "</body>", 1)
-        html, feedback = attach_controls(html, path, cfg.profile)
         return _report_response(html, localize=ui or settings_link, feedback=feedback,
                                 language=report_language)
 
@@ -226,7 +232,8 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
         cfg = _cfg()
         latest = next(iter(hist.list_runs(limit=1, profile=cfg.profile)), None)
         after = latest["id"] if latest else 0
-        if latest and (latest["status"] == "running" or (latest["status"] == "completed" and not latest["report_path"])):
+        if latest and (task_runs.report_progress(latest)["status"] == "running"
+                       or (latest["status"] == "completed" and not latest["report_path"])):
             after -= 1
         report = _latest_report(cfg, include_demo=False)
         date = _saved_report_date(report) if report else ""
@@ -239,11 +246,11 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
                             headers={"Cache-Control": "no-store"})
 
     @app.get("/", response_class=HTMLResponse)
-    def dashboard(ui: bool = False):
+    def dashboard(ui: bool = False, full: bool = False):
         cfg = _cfg()
         previous = _latest_report(cfg, include_demo=False)
         if previous is not None:
-            return _report(previous, ui, settings_link=True)
+            return _report(previous, ui, settings_link=True, full=full)
         result = app.state.last_run
         if result is not None and result.config_profile != cfg.profile:
             result = None
@@ -631,7 +638,7 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
         path = os.path.join(cfg.output_dir(), base)
         if Path(base).suffix.lower() not in {".html", ".htm"} or not os.path.isfile(path):
             return HTMLResponse("<h3>report not found</h3>", status_code=404)
-        return _report(path, ui, settings_link=True)
+        return _report(path, ui, settings_link=True, full=True)
 
     @app.get("/settings", response_class=HTMLResponse)
     def settings_page():
@@ -1121,10 +1128,10 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
         return demo if include_demo else None
 
     @app.get("/report/latest")
-    def report_latest(ui: bool = False):
+    def report_latest(ui: bool = False, full: bool = False):
         path = _latest_report(_cfg())
         if path is not None:
-            return _report(path, ui, settings_link=True)
+            return _report(path, ui, settings_link=True, full=full)
         return JSONResponse({"error": "no report yet"}, status_code=404)
 
     @app.get("/api/launchd/status")
@@ -1370,23 +1377,25 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
                 "<a href='/history'>返回历史</a></main></body></html>")
 
     @app.get("/api/history/{run_id}")
-    def api_history_detail(run_id: int):
-        row = hist.get_run(run_id)
+    def api_history_detail(run_id: int, summary: bool = False):
+        row = hist.get_run(run_id, include_snapshot=not summary)
+        if row and summary:
+            return JSONResponse(task_runs.report_progress(row, row["task"]), headers={"Cache-Control": "no-store"})
         if row and row["task"]:
             from .delivery_receipts import list_receipts
             row["receipts"] = list_receipts(str(run_id))
         return JSONResponse(row) if row else JSONResponse({"error": "记录不存在"}, status_code=404)
 
     @app.get("/history/{run_id}/report")
-    def history_task_report(run_id: int, ui: bool = False):
-        row = hist.get_run(run_id)
+    def history_task_report(run_id: int, ui: bool = False, full: bool = False):
+        row = hist.get_run(run_id, include_snapshot=False)
         task = row and row["task"]
         if task and task["report_ready"] and Path(task["report_file"]).is_file():
-            return _report(task["report_file"], ui, settings_link=True)
+            return _report(task["report_file"], ui, settings_link=True, full=full)
         if row and not task and row.get("report_path"):
             path = Path(_cfg().output_dir(), os.path.basename(row["report_path"]))
             if path.is_file():
-                return _report(path, ui, settings_link=True)
+                return _report(path, ui, settings_link=True, full=full)
         response = _page("<h3>日报未生成或已清理。</h3>")
         response.status_code = 404
         return response

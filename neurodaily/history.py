@@ -22,6 +22,8 @@ from .search import QUERY_VERSION
 from .workspace_state import runtime_output_dir
 
 _LOCK = threading.Lock()
+_RUN_COLUMNS = ("id, fingerprint, profile, started_at, finished_at, status, skipped_reason, "
+                "item_count, source_counts, report_path, summary, task, report_revision, report_enriching, stage_seconds")
 
 
 def db_path() -> str:
@@ -134,8 +136,14 @@ def init_db() -> None:
         for column in ("snapshot", "task", "checkpoint"):
             if column not in columns:
                 conn.execute(f"ALTER TABLE search_history ADD COLUMN {column} TEXT")
+        for column, definition in (("report_revision", "INTEGER NOT NULL DEFAULT 0"),
+                                   ("report_enriching", "INTEGER NOT NULL DEFAULT 0"),
+                                   ("stage_seconds", "TEXT")):
+            if column not in columns:
+                conn.execute(f"ALTER TABLE search_history ADD COLUMN {column} {definition}")
         conn.execute("CREATE INDEX IF NOT EXISTS history_task_status "
                      "ON search_history(status, id) WHERE task IS NOT NULL")
+        conn.execute("CREATE INDEX IF NOT EXISTS history_profile_id ON search_history(profile, id)")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS delivered_records (
                 profile TEXT NOT NULL,
@@ -304,7 +312,7 @@ def is_duplicate(fingerprint: str, max_age_hours: int | None = None) -> dict | N
     with _LOCK, closing(_connect()) as conn:
         if cutoff:
             row = conn.execute(
-                """SELECT * FROM search_history
+                f"""SELECT {_RUN_COLUMNS}, snapshot FROM search_history
                    WHERE fingerprint=? AND status IN ('completed','skipped')
                      AND started_at >= ? ORDER BY id DESC LIMIT 1""",
                 (fingerprint, cutoff),
@@ -313,7 +321,7 @@ def is_duplicate(fingerprint: str, max_age_hours: int | None = None) -> dict | N
             # default: same calendar-day duplicate
             today_start = datetime.now().strftime("%Y-%m-%dT00:00:00")
             row = conn.execute(
-                """SELECT * FROM search_history
+                f"""SELECT {_RUN_COLUMNS}, snapshot FROM search_history
                    WHERE fingerprint=? AND status IN ('completed','skipped')
                      AND started_at >= ? ORDER BY id DESC LIMIT 1""",
                 (fingerprint, today_start),
@@ -330,46 +338,59 @@ def list_runs(limit: int = 100, profile: str | None = None) -> list[dict]:
     with _LOCK, closing(_connect()) as conn:
         if profile:
             rows = conn.execute(
-                "SELECT * FROM search_history WHERE profile=? ORDER BY id DESC LIMIT ?",
+                f"SELECT {_RUN_COLUMNS}, snapshot IS NOT NULL AS has_snapshot FROM search_history WHERE profile=? ORDER BY id DESC LIMIT ?",
                 (profile, limit),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT * FROM search_history ORDER BY id DESC LIMIT ?", (limit,)
+                f"SELECT {_RUN_COLUMNS}, snapshot IS NOT NULL AS has_snapshot FROM search_history ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
     out = []
     for r in rows:
         d = dict(r)
-        d.pop("checkpoint", None)
         d["task"] = json.loads(d["task"]) if d["task"] else None
         d["source_counts"] = json.loads(d.get("source_counts") or "{}")
-        d["has_snapshot"] = bool(d.pop("snapshot", None))
+        d["stage_seconds"] = json.loads(d.get("stage_seconds") or "{}")
+        d["has_snapshot"] = bool(d["has_snapshot"])
         out.append(d)
     return out
 
 
-def get_run(run_id: int) -> dict | None:
+def get_run(run_id: int, *, include_snapshot: bool = True) -> dict | None:
     init_db()
+    snapshot = "snapshot" if include_snapshot else "snapshot IS NOT NULL AS has_snapshot"
     with _LOCK, closing(_connect()) as conn:
         row = conn.execute(
-            "SELECT * FROM search_history WHERE id=?", (run_id,)
+            f"SELECT {_RUN_COLUMNS}, {snapshot} FROM search_history WHERE id=?", (run_id,)
         ).fetchone()
     if not row:
         return None
     d = dict(row)
-    d.pop("checkpoint", None)
     d["task"] = json.loads(d["task"]) if d["task"] else None
     d["source_counts"] = json.loads(d.get("source_counts") or "{}")
-    d["snapshot"] = json.loads(d["snapshot"]) if d.get("snapshot") else None
+    d["stage_seconds"] = json.loads(d.get("stage_seconds") or "{}")
+    if include_snapshot:
+        d["snapshot"] = json.loads(d["snapshot"]) if d.get("snapshot") else None
+    else:
+        d["has_snapshot"] = bool(d["has_snapshot"])
     return d
 
 
-def set_report_path(run_id: int, report_path: str) -> None:
+def set_report_path(run_id: int, report_path: str, *, revision: int = 0, enriching: bool = False) -> None:
     init_db()
-    with _LOCK, closing(_connect()) as conn:
-        conn.execute("UPDATE search_history SET report_path=? WHERE id=?",
-                     (report_path, run_id))
-        conn.commit()
+    with _LOCK, closing(_connect()) as conn, conn:
+        conn.execute("UPDATE search_history SET report_path=?, report_revision=?, report_enriching=? WHERE id=?",
+                     (report_path, revision, enriching, run_id))
+
+
+def save_stage_seconds(run_id: int, values: dict) -> None:
+    with _LOCK, closing(_connect()) as conn, conn:
+        conn.execute("UPDATE search_history SET stage_seconds=? WHERE id=?", (json.dumps(values), run_id))
+
+
+def end_report_enrichment(run_id: int) -> None:
+    with _LOCK, closing(_connect()) as conn, conn:
+        conn.execute("UPDATE search_history SET report_enriching=0 WHERE id=?", (run_id,))
 
 
 def delete_run(run_id: int) -> bool:

@@ -1,7 +1,7 @@
 """Markup for the profile-scoped search optimization workbench."""
 
 OPTIMIZATION_HEAD = """<link rel="stylesheet" href="/static/optimization/workbench.css?v=4">
-<script type="module" src="/static/optimization/workbench.js?v=6"></script>"""
+<script type="module" src="/static/optimization/workbench.js?v=7"></script>"""
 
 OPTIMIZATION_WORKBENCH = """
 <div id="optimization-workbench" data-workbench-version="5" data-no-i18n aria-labelledby="optimization-title">

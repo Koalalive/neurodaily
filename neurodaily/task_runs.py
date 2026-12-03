@@ -4,6 +4,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import zlib
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -99,9 +100,9 @@ def _json(data) -> str:
     return json.dumps(data, ensure_ascii=False)
 
 
-def _checkpoint(result: DigestResult) -> str:
+def _checkpoint(result: DigestResult) -> bytes:
     positions = {id(item): index for index, item in enumerate(result.items)}
-    return _json({
+    payload = _json({
         "items": [item.to_dict() for item in result.items],
         "sections": {key: [positions[id(item)] for item in items] for key, items in result.sections.items()},
         "health": result.health, "generated_at": result.generated_at,
@@ -117,6 +118,7 @@ def _checkpoint(result: DigestResult) -> str:
         "search_window": result.search_window,
         "delta": result.delta, "profile_revision": result.profile_revision,
     })
+    return zlib.compress(payload.encode("utf-8"), level=1)
 
 
 def load_result(run_id: int) -> DigestResult | None:
@@ -125,7 +127,8 @@ def load_result(run_id: int) -> DigestResult | None:
         row = conn.execute("SELECT checkpoint, task FROM search_history WHERE id=?", (run_id,)).fetchone()
     if not row or not row[0]:
         return None
-    data = json.loads(row[0])
+    payload = row[0]
+    data = json.loads(zlib.decompress(payload) if isinstance(payload, bytes) else payload)
     items = [Item(**item) for item in data["items"]]
     data["items"] = items
     data["sections"] = {key: [items[index] for index in group] for key, group in data["sections"].items()}
@@ -299,11 +302,23 @@ def latest(*, profile: str | None = None, ready: bool = False) -> dict | None:
     return json.loads(row[0]) if row else None
 
 
+def report_progress(row, task=None) -> dict:
+    if task:
+        return {**{key: task[key] for key in ("id", "status", "report_ready")},
+                "report_revision": task.get("report_revision", 1)}
+    enriching = False
+    if row["report_enriching"] and row["finished_at"]:
+        finished = datetime.fromisoformat(row["finished_at"]).astimezone()
+        enriching = (datetime.now().astimezone() - finished).total_seconds() < 3600
+    return {"id": row["id"], "status": "running" if enriching else row["status"],
+            "report_ready": bool(row["report_path"]), "report_revision": row["report_revision"] or 1}
+
+
 def reports_since(after: int, *, profile: str, output: Path) -> list[dict]:
     history.init_db()
     reports = []
     with history._LOCK, closing(history._connect()) as conn:
-        rows = conn.execute("""SELECT id, status, report_path, task FROM search_history
+        rows = conn.execute("""SELECT id, status, report_path, task, report_enriching, report_revision, finished_at FROM search_history
             WHERE id>? AND profile=? AND report_path <> '' AND
             ((task IS NOT NULL AND checkpoint IS NOT NULL) OR (task IS NULL AND status='completed'))
             ORDER BY id""", (after, profile))
@@ -316,8 +331,7 @@ def reports_since(after: int, *, profile: str, output: Path) -> list[dict]:
                 name = row["report_path"]
                 if Path(name).name != name or not (output / name).is_file():
                     continue
-            reports.append({"id": row["id"], "status": row["status"], "report_ready": True,
-                            "report_revision": task.get("report_revision", 1) if task else 1})
+            reports.append(report_progress(row, task))
             if len(reports) == 100:
                 break
     return reports

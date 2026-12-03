@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 from pathlib import Path
 from unittest import TestCase, mock
 
+from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
 from neurodaily import history
@@ -157,3 +158,36 @@ class ReportDeltaTests(TestCase):
         self.config.profile = "oncology"
         self.config.save(self.config_path)
         self.assertEqual(client.get(route, params={"record": key}).status_code, 404)
+
+    def test_app_paginates_saved_cards_and_serves_only_the_selected_record(self):
+        from neurodaily.report_feedback import record_key
+        from neurodaily.report_pages import PAGE_SIZE
+
+        items = [paper(f"Entry {index:02d}", f"10.1000/{index}") for index in range(PAGE_SIZE + 3)]
+        for item in items:
+            item.summary = item.title + " private fixture abstract"
+        report, path = self._report("paged.html", "24", items, [source("pubmed")])
+        client = TestClient(create_app(self.config_path))
+        page = f"/history/{report.history_id}/report"
+        cards = lambda html: BeautifulSoup(html, "html.parser").select("#papers details.card")
+        first = BeautifulSoup(client.get(page).text, "html.parser")
+        self.assertEqual(len(first.select("#papers details.card")), PAGE_SIZE)
+        self.assertEqual(first.select_one('[data-report-page="papers"]')["data-total"], str(len(items)))
+        self.assertEqual(len(cards(client.get(f"{page}?full=1").text)), len(items))
+        self.assertEqual(len(cards(client.get(f"/reports/{path.name}").text)), len(items))
+        url = f"/api/history/{report.history_id}/records"
+        more = client.get(url, params={"section": "papers", "offset": PAGE_SIZE}).json()
+        self.assertEqual((more["next_offset"], more["total"]), (len(items), len(items)))
+        fragment = BeautifulSoup(more["html"], "html.parser")
+        self.assertEqual(len(fragment.select("details.card")), 3)
+        self.assertFalse({card.select_one("h3").get_text() for card in first.select("#papers details.card")}
+                         & {card.select_one("h3").get_text() for card in fragment.select("details.card")})
+        key = record_key(history.get_run(report.history_id)["snapshot"]["records"][-1])
+        single = client.get(f"{url}/{key}")
+        self.assertEqual(single.status_code, 200)
+        self.assertIn(items[-1].summary, single.text)
+        self.assertNotIn(items[0].summary, single.text)
+        self.assertEqual(client.get(url, params={"section": "invalid"}).status_code, 404)
+        self.config.profile = "other"
+        self.config.save(self.config_path)
+        self.assertEqual(client.get(f"{url}/{key}").status_code, 404)

@@ -277,8 +277,8 @@ html,body{height:100%;overflow:hidden}
         }
       }
       for (const id of pendingReports.keys()) {
-        const response = await fetch(`/api/history/${id}`, {cache: 'no-store'});
-        if (response.ok) updateReport((await response.json()).task);
+        const response = await fetch(`/api/history/${id}?summary=1`, {cache: 'no-store'});
+        if (response.ok) updateReport(await response.json());
         else if (response.status === 404) pendingReports.delete(id);
       }
     } catch (_) { /* Keep the current tabs through a temporary sidecar error. */ }
