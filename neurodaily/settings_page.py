@@ -1,7 +1,5 @@
 """Settings GUI page for NeuroDaily (dependency-free vanilla JS)."""
 
-from .optimization_ui import OPTIMIZATION_HEAD, OPTIMIZATION_WORKBENCH
-
 DASHBOARD_SETTINGS_LINK = (
     '<a href="/settings" style="position:fixed;top:12px;right:16px;z-index:9999;'
     'background:#0e1013;border:1px solid #c8a96b;color:#c8a96b;padding:6px 12px;'
@@ -96,7 +94,6 @@ html { color-scheme: dark; scrollbar-color: #3a4352 #0b0b0c; scrollbar-width: th
 ::-webkit-scrollbar-thumb { background: #3a4352; border: 2px solid #0b0b0c; border-radius: 999px; }
 ::-webkit-scrollbar-thumb:hover { background: #58647a; }
 </style>
-<!-- OPTIMIZATION_HEAD -->
 </head>
 <body>
 <header><h1>NeuroDaily Settings</h1><a href="/">← Back to dashboard</a><span class="mini" id="cfgpath"></span></header>
@@ -251,7 +248,7 @@ html { color-scheme: dark; scrollbar-color: #3a4352 #0b0b0c; scrollbar-width: th
       </details>
       <div class="search-preview" id="search_preview_results" aria-label="Search preview by source"></div>
     </div>
-    <!-- OPTIMIZATION_WORKBENCH -->
+    <p><a href="/agent">打开 Agent 工作台</a></p>
   </section>
 
   <section>
@@ -276,7 +273,8 @@ html { color-scheme: dark; scrollbar-color: #3a4352 #0b0b0c; scrollbar-width: th
     <div class="grid2">
       <div><label>Daily: paper hours</label><input type="number" id="win_daily" min="1" max="720"></div>
       <div><label>Manual: paper hours</label><input type="number" id="win_manual" min="1" max="8760"></div>
-      <div><label>Trials: hours</label><input type="number" id="win_trials" min="1" max="8760"></div>
+      <div><label for="win_daily_trials">Daily: clinical trial hours</label><input type="number" id="win_daily_trials" min="1" max="8760"></div>
+      <div><label for="win_trials">Manual trials / conferences: hours</label><input type="number" id="win_trials" min="1" max="8760"></div>
       <div><label>Funding: hours</label><input type="number" id="win_funding" min="1" max="8760"></div>
       <div><label>News / policy: hours</label><input type="number" id="win_news" min="1" max="8760"></div>
     </div>
@@ -894,6 +892,7 @@ function render(){
   var w = BASE.windows || {};
   el('win_daily').value = (w.daily_paper_hours != null ? w.daily_paper_hours : 36);
   el('win_manual').value = (w.manual_paper_hours != null ? w.manual_paper_hours : 240);
+  el('win_daily_trials').value = (w.daily_trials_hours != null ? w.daily_trials_hours : 36);
   el('win_trials').value = (w.trials_hours != null ? w.trials_hours : 168);
   el('win_funding').value = (w.funding_hours != null ? w.funding_hours : 36);
   el('win_news').value = (w.news_hours != null ? w.news_hours : 36);
@@ -1198,6 +1197,7 @@ function collect(){
   data.windows=Object.assign({},data.windows||{});
   data.windows.daily_paper_hours=parseInt(el('win_daily').value||'36',10);
   data.windows.manual_paper_hours=parseInt(el('win_manual').value||'240',10);
+  data.windows.daily_trials_hours=parseInt(el('win_daily_trials').value||'36',10);
   data.windows.trials_hours=parseInt(el('win_trials').value||'168',10);
   data.windows.funding_hours=parseInt(el('win_funding').value||'36',10);
   data.windows.news_hours=parseInt(el('win_news').value||'36',10);
@@ -1633,7 +1633,3 @@ setInterval(function(){if(!document.hidden) loadDiagnostics(true);},10000);
 </script>
 </body></html>
 """
-
-SETTINGS_HTML = SETTINGS_HTML.replace("<!-- OPTIMIZATION_HEAD -->", OPTIMIZATION_HEAD).replace(
-    "<!-- OPTIMIZATION_WORKBENCH -->", OPTIMIZATION_WORKBENCH
-)

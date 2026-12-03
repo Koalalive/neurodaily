@@ -118,7 +118,7 @@ class ResearchExpansionTests(unittest.TestCase):
         self.assertEqual(paper.extra["publication_updates"][1]["doi"], "10.1234/retraction")
 
     def test_trial_status_change_uses_previous_registry_observation(self):
-        with TemporaryDirectory() as directory, patch.dict("neurodaily.history.DEFAULT_DIRS", {"output": directory}):
+        with TemporaryDirectory() as directory, patch.dict("neurodaily.config.DEFAULT_DIRS", {"output": directory}):
             previous = Item("Fixture", kind="trial", extra={"nct": "NCT01234567", "status": "RECRUITING",
                                                             "trial_dates": {"last_update_posted": "2026-11-20"}})
             track_trial_changes([previous], "neuro")

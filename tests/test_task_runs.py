@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Event
 from unittest import mock
@@ -342,6 +342,29 @@ class SearchTaskTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn(f'name="nd-report-run-id" content="{second}"', response.text)
         self.assertNotIn(f'name="nd-report-run-id" content="{first}"', response.text)
+
+    def test_newer_scheduled_cli_report_replaces_an_older_web_report(self):
+        old = self.client.post("/api/run?force=1").json()["task_id"]
+        started = datetime.fromisoformat(history.get_run(old)["started_at"]) + timedelta(minutes=1)
+        date = started.date().isoformat()
+        filename = "scheduled.html"
+        new = history.record_run("scheduled-fixture", self.cfg.profile, "completed",
+                                 started.isoformat(), started.isoformat())
+        scheduled = self.folder / filename
+        history.set_report_path(new, filename)
+        self.assertEqual(self.client.get(f"/api/ui/reports?after={old}").json()["reports"], [])
+        scheduled.write_text(f'<html><head><meta name="nd-report-date" content="{date}"><meta '
+                             f'name="nd-report-run-id" content="{new}"></head>'
+                             '<body>New scheduled report</body></html>', encoding="utf-8")
+        os.utime(scheduled, (100, 100))
+
+        for path in ("/", "/report/latest", f"/history/{new}/report"):
+            with self.subTest(path=path):
+                self.assertTrue("New scheduled report" in self.client.get(path).text)
+        listing = self.client.get(f"/api/ui/reports?after={old}").json()["reports"]
+        self.assertEqual(listing, [{"id": new, "status": "completed", "report_ready": True, "report_revision": 1}])
+        workspace = self.client.get("/desktop")
+        self.assertIn(f'let scanAfter = {new}', workspace.text)
 
     def test_workspace_persists_language_and_opens_only_new_ready_reports(self):
         self.assertEqual(self.client.get("/api/ui/preferences").json(), {"language": "zh"})

@@ -6,14 +6,14 @@ from hashlib import sha256
 from pathlib import Path
 import re
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from starlette.responses import JSONResponse
 
 from . import history
 from .records import record_ids
 
-ASSET_URL = "/static/report/feedback.js"
+ASSET_URL = "/static/report/feedback.js?v=2"
 _RUN_META = re.compile(r'<meta name="nd-report-run-id" content="([1-9][0-9]{0,17})">')
 _KINDS = {"paper", "trial", "news", "policy", "funding", "drug", "device", "conference"}
 
@@ -28,6 +28,10 @@ def record_key(record: dict) -> str:
 
 def item_key(item) -> str:
     return record_key({"kind": item.kind, "ids": item.extra.get("record_ids") or record_ids(item)})
+
+
+def workbench_record(record: dict, run_id: int) -> dict:
+    return {**record, "report_run_id": run_id, "report_record_key": record_key(record)}
 
 
 def _aliases(record: dict) -> list[str]:
@@ -54,7 +58,7 @@ def _formal_report(run_id: int, profile: str) -> dict | None:
 def attach_controls(html: str, path: Path, profile: str) -> tuple[str, bool]:
     """Add local application code only when the file matches formal history."""
     meta = _RUN_META.search(html)
-    if not meta or "data-report-record=" not in html or not (row := _formal_report(int(meta[1]), profile)):
+    if not meta or not (row := _formal_report(int(meta[1]), profile)):
         return html, False
     task_path = (row.get("task") or {}).get("report_file")
     if path.name != row["report_path"] or (task_path and Path(task_path).resolve() != path.resolve()):
@@ -64,6 +68,42 @@ def attach_controls(html: str, path: Path, profile: str) -> tuple[str, bool]:
     if "</body>" not in html:
         return html, False
     return html.replace("</body>", controls + "</body>", 1), True
+
+
+def agent_context(profile: str, run_id: int, *, source=None, record=None, include_entry=False) -> dict:
+    """Resolve an Agent workbench link against the same profile's saved report."""
+    row = _formal_report(run_id, profile)
+    if row is None and source and not record and 0 < run_id <= 2**63 - 1:
+        candidate = history.get_run(run_id) or {}
+        if candidate.get("profile") == profile and (candidate.get("task") or {}).get("mode") in {"manual", "daily"}:
+            row = candidate
+    if row is None:
+        raise LookupError("Report evidence not found")
+    snapshot = row.get("snapshot") or {}
+    sources = {item.get("source"): item for item in snapshot.get("sources") or []
+               if isinstance(item, dict) and isinstance(item.get("source"), str)}
+    if source and source not in sources:
+        observed = ((row.get("task") or {}).get("sources") or {}).get(source)
+        if isinstance(observed, dict):
+            sources[source] = observed
+    if source and source not in sources:
+        raise LookupError("Source evidence not found")
+    result = {"history_run_id": run_id}
+    if record:
+        selected = next((item for item in snapshot.get("records") or []
+                         if isinstance(item, dict) and record_key(item) == record), None)
+        if selected is None:
+            raise LookupError("Record evidence not found")
+        result.update(record=record, record_title=str(selected.get("title") or "")[:500],
+                      kind=str(selected.get("kind") or ""), record_date=_record_date(selected))
+        if include_entry:
+            result["entry"] = workbench_record(selected, run_id)
+        if not source:
+            available = [selected.get("source"), *(selected.get("source_names") or [])]
+            source = next((name for name in available if isinstance(name, str) and name in sources), None)
+    if source:
+        result.update(source=source, source_status=str(sources[source].get("status") or "")[:40])
+    return result
 
 
 class Vote(BaseModel):
@@ -89,6 +129,16 @@ def router(optimizer):
     def unavailable():
         return JSONResponse({"error": "Report evidence not found"}, status_code=404)
 
+    @api.get("/{run_id}/agent-context")
+    def fetch_agent_context(run_id: int, source: str | None = Query(None, min_length=1, max_length=160),
+                            record: str | None = Query(None, pattern=r"^[0-9a-f]{64}$")):
+        _, config = optimizer.current()
+        try:
+            context = agent_context(config.profile, run_id, source=source, record=record, include_entry=True)
+        except LookupError:
+            return unavailable()
+        return JSONResponse(context, headers={"Cache-Control": "no-store"})
+
     @api.get("/{run_id}/feedback")
     def report_feedback(run_id: int):
         scope, config = optimizer.current()
@@ -111,7 +161,8 @@ def router(optimizer):
         if record is None:
             return unavailable()
         rules = [rule for rule in (record.get("matched_rules") or []) if isinstance(rule, str)]
-        optimizer.store.record_feedback(scope, _aliases(record), payload.relevant, _record_date(record),
+        feedback_date = _record_date({"date": _record_date(record), "seen_at": row.get("started_at")})
+        optimizer.store.record_feedback(scope, _aliases(record), payload.relevant, feedback_date,
                                         report_id=run_id, record_key=payload.record_key,
                                         title=str(record.get("title") or ""), source=str(record.get("source") or ""),
                                         journal=str(record.get("journal") or ""), rules=rules)

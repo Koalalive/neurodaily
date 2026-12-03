@@ -124,8 +124,36 @@ class ReportDeltaTests(TestCase):
         self.assertEqual(client.post(route, json={"record_key": key, "relevant": False}).status_code, 200)
         self.assertEqual(client.get(route).json()["feedback"], {key: False})
         feedback = client.get("/api/optimization").json()["report_feedback"]
-        self.assertEqual([(row["title"], row["relevant"]) for row in feedback], [("Watched paper", False)])
+        self.assertEqual(feedback, [])
+        self.assertEqual(client.get("/api/optimization").json()["labels"], [])
+        self.assertEqual(client.post("/api/optimization/plan", json={"text": "Use votes", "use_report_feedback": True})
+                         .json()["report_feedback"], {"enabled": True, "count": 1})
         self.assertEqual(Path(self.config_path).read_bytes(), original_config)
         self.config.profile = "oncology"
         self.config.save(self.config_path)
         self.assertEqual(client.get(route).status_code, 404)
+
+    def test_agent_context_matches_saved_record_and_source_in_current_profile(self):
+        from neurodaily.report_feedback import record_key
+
+        item = paper("Watched paper", "10.1000/watched")
+        item.summary = "Saved abstract"
+        item.authors = ["Example Author"]
+        result, _ = self._report("agent.html", "24", [item],
+                                 [source("pubmed"), source("openalex", "timeout", "partial")])
+        route = f"/api/history/{result.history_id}/agent-context"
+        key = record_key(history.get_run(result.history_id)["snapshot"]["records"][0])
+        client = TestClient(create_app(self.config_path))
+        context = client.get(route, params={"record": key}).json()
+        self.assertEqual((context["record_title"], context["source"]), ("Watched paper", "pubmed"))
+        self.assertEqual(context["entry"]["details"]["summary"], "Saved abstract")
+        self.assertEqual(context["entry"]["details"]["authors"], "Example Author")
+        self.assertEqual(context["entry"]["report_record_key"], key)
+        self.assertEqual(client.get(route, params={"source": "openalex"}).json()["source_status"], "timeout")
+        self.assertEqual(client.get(route, params={"source": "unconfigured"}).status_code, 404)
+        self.assertEqual(client.get(route, params={"record": "0" * 64}).status_code, 404)
+        report = client.get(f"/history/{result.history_id}/report")
+        self.assertIn('data-agent-source="openalex"', report.text)
+        self.config.profile = "oncology"
+        self.config.save(self.config_path)
+        self.assertEqual(client.get(route, params={"record": key}).status_code, 404)

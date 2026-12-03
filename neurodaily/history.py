@@ -17,15 +17,15 @@ from contextlib import closing, contextmanager
 from datetime import datetime
 from uuid import uuid4
 
-from .config import DEFAULT_DIRS
-from .records import record_ids
+from .records import record_details, record_ids
 from .search import QUERY_VERSION
+from .workspace_state import runtime_output_dir
 
 _LOCK = threading.Lock()
 
 
 def db_path() -> str:
-    return os.path.join(DEFAULT_DIRS["output"], "search_history.db")
+    return str(runtime_output_dir() / "search_history.db")
 
 
 def _connect() -> sqlite3.Connection:
@@ -186,7 +186,7 @@ def record_run(fingerprint: str, profile: str, status: str, started_at: str,
 def search_snapshot(config, mode, health, items, windows, *, search_window=None, profile_revision=None) -> dict:
     def record(item):
         trial = item.extra.get("trial_dates") or {}
-        return {"ids": item.extra.get("record_ids") or record_ids(item),
+        return {"ids": item.extra.get("record_ids") or record_ids(item), "details": record_details(item),
                 "title": item.title, "url": item.url, "kind": item.kind, "source": item.source,
                 "journal": item.extra.get("journal", ""), "tags": item.tags, "date": item.date,
                 "seen_at": item.extra.get("source_discovered_at", ""),

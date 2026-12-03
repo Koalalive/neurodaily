@@ -14,12 +14,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import signal
-import socket
 import subprocess
 import sys
 import time
-import urllib.request
 from pathlib import Path
 
 from . import __version__
@@ -132,25 +129,49 @@ def cmd_run(args) -> int:
 # ---------------------------------------------------------------------------
 # serve
 # ---------------------------------------------------------------------------
+def _serve_workspace(args, run_server) -> int:
+    from .file_lock import file_lock
+    from .workspace_service import ListenerUnavailable, reserve_listeners
+    from .workspace_state import workspace_lock_path, workspace_state
+
+    config_path = Path(args.config or Config.default_path()).expanduser().resolve()
+    host = getattr(args, "host", "127.0.0.1")
+    try:
+        with reserve_listeners(host, args.port) as listeners:
+            with file_lock(workspace_lock_path(config_path), blocking=False) as acquired:
+                if not acquired:
+                    print("[neurodaily] this configuration is already open in another workspace", file=sys.stderr)
+                    return 1
+                with workspace_state(config_path):
+                    return run_server(args, config_path, listeners)
+    except ListenerUnavailable as exc:
+        print(f"[neurodaily] {exc}", file=sys.stderr)
+        return 1
+
+
 def cmd_serve(args) -> int:
-    import os
+    return _serve_workspace(args, _run_serve)
+
+
+def _run_serve(args, config_path: Path, listeners) -> int:
     import uvicorn
     from .webapp import create_app
     if getattr(args, "demo", False):
         os.environ["NEURODAILY_DEMO"] = "1"
-    app = create_app(args.config)
+    app = create_app(str(config_path))
     host = getattr(args, "host", "127.0.0.1")
-    base_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
-    try:
-        app.state.base_url = f"http://{base_host}:{args.port}"
-    except Exception:
-        pass
-    print(f"[neurodaily] web app → http://{host}:{args.port}")
+    base_host = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    if ":" in base_host:
+        base_host = f"[{base_host}]"
+    port = listeners[0].getsockname()[1]
+    app.state.base_url = f"http://{base_host}:{port}"
+    print(f"[neurodaily] web app → {app.state.base_url}", flush=True)
     if getattr(args, "open", False):
         import threading, webbrowser
-        threading.Timer(2.0, lambda: webbrowser.open(f"http://{host}:{args.port}/settings")).start()
-    uvicorn.run(app, host=host, port=args.port, log_level="info")
-    return 0
+        threading.Timer(2.0, lambda: webbrowser.open(f"{app.state.base_url}/settings")).start()
+    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="info"))
+    server.run(sockets=listeners)
+    return 0 if server.started else 1
 
 
 def _valid_web_port(value: str) -> int:
@@ -164,24 +185,35 @@ def _valid_web_port(value: str) -> int:
 
 
 def cmd_web(args) -> int:
-    from pathlib import Path
+    return _serve_workspace(args, _run_web)
+
+
+def _run_web(args, config_path: Path, listeners) -> int:
+    from hmac import compare_digest
     from threading import Thread
     import webbrowser
 
+    from starlette.background import BackgroundTask
     from starlette.middleware.trustedhost import TrustedHostMiddleware
     from starlette.responses import JSONResponse
     import uvicorn
 
     from .webapp import create_app
+    from .workspace_service import SERVICE_HEADER, register_workspace
 
     host = "127.0.0.1"
     base_url = f"http://{host}:{args.port}"
     workspace_url = f"{base_url}/desktop"
-    config_path = Path(args.config or Config.default_path()).expanduser()
     app = create_app(str(config_path), desktop=True, open_report_browser=False)
 
     @app.middleware("http")
     async def local_origin(request, call_next):
+        credential = request.headers.get(SERVICE_HEADER)
+        private_route = request.url.path in {"/api/service/identity", "/api/service/shutdown"}
+        if (private_route or credential is not None) and not compare_digest(
+            (credential or "").encode(), workspace.token.encode()
+        ):
+            return JSONResponse({"error": "This request does not match the running workspace."}, status_code=403)
         origin = request.headers.get("origin")
         if origin is not None and request.method not in {"GET", "HEAD", "OPTIONS"}:
             expected = "http://" + request.headers.get("host", "").lower()
@@ -192,6 +224,17 @@ def cmd_web(args) -> int:
 
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=[host, "localhost"])
     app.state.base_url = base_url
+
+    @app.get("/api/service/identity")
+    def service_identity():
+        return JSONResponse({"pid": workspace.pid}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/service/shutdown")
+    def service_shutdown():
+        def stop():
+            server.should_exit = True
+
+        return JSONResponse({"ok": True}, background=BackgroundTask(stop))
 
     def open_workspace() -> None:
         try:
@@ -211,17 +254,17 @@ def cmd_web(args) -> int:
 
     server_config = uvicorn.Config(app, host=host, port=args.port, log_level="info",
                                    access_log=False, proxy_headers=False)
-    with server_config.bind_socket() as listener:
-        if not config_path.exists():
-            cfg = DEFAULT_CONFIG()
-            cfg.scheduled["enabled"] = False
-            try:
-                cfg.save(str(config_path))
-            except OSError as exc:
-                print(f"[neurodaily] Could not initialise {config_path}: {exc}", file=sys.stderr)
-                return 1
+    if not config_path.exists():
+        cfg = DEFAULT_CONFIG()
+        cfg.scheduled["enabled"] = False
+        try:
+            cfg.save(str(config_path))
+        except OSError as exc:
+            print(f"[neurodaily] Could not initialise {config_path}: {exc}", file=sys.stderr)
+            return 1
+    with register_workspace(args.port, config_path) as workspace:
         server = WorkspaceServer(server_config)
-        server.run(sockets=[listener])
+        server.run(sockets=listeners)
     return 0 if server.started else 1
 
 
@@ -407,15 +450,16 @@ def cmd_mail(args) -> int:
         if args.remove:
             argv += ["--remove", args.remove]
         return mail_tui.main(argv)
-    from .mailer import load_last, render_email, save_last, send_digest, send_test, send_with_retry
+    from .mailer import (load_last, render_email, report_attachment, save_last, saved_attachment,
+                         send_test, send_with_retry)
     if getattr(args, "send_latest", False):
         last = load_last()
         if not last:
             print("[neurodaily] no cached email yet; run 'mail --send' first")
             return 1
-        att = last.get("attachment") or ""
-        atts = [att] if att and os.path.exists(att) else None
-        send_with_retry(last["subject"], last["html"], last["text"], attachments=atts)
+        attachment = saved_attachment(last)
+        send_with_retry(last["subject"], last["html"], last["text"],
+                        attachments=[attachment] if attachment else None)
         print(f"[neurodaily] 📧 resent: {last['subject']}")
         return 0
     if args.test:
@@ -438,10 +482,9 @@ def cmd_mail(args) -> int:
         fmt = cfg.output.get("filename_format") or "neurodaily_%Y-%m-%d.html"
         report_path = os.path.join(cfg.output_dir(), datetime.now().strftime(fmt))
         save_report(result, report_path)
-        from .mailer import load_cfg as _mail_cfg
-        atts = [report_path] if _mail_cfg().get("attach_report", True) else None
-        send_with_retry(subject, html, text, attachments=atts)
-        save_last(subject, html, text, report_path if atts else None)
+        attachment = report_attachment(result, report_path)
+        send_with_retry(subject, html, text, attachments=[attachment])
+        save_last(subject, html, text, attachment)
         print(f"[neurodaily] 📧 sent: {subject}")
     if not args.preview and not args.send and not args.test:
         print("[neurodaily] nothing to do: use --test, --preview PATH, or --send")
@@ -759,86 +802,38 @@ def _service_url(port: int) -> str:
     return f"http://127.0.0.1:{port}"
 
 
-def _service_pid_path(port: int) -> Path:
-    return Path(DEFAULT_DIRS["output"]) / f"neurodaily-web-{port}.pid"
+def _service_stop(port, workspace) -> bool:
+    from .workspace_service import load_workspace, port_open, request
 
-
-def _service_json(port: int, path: str) -> dict:
-    with urllib.request.urlopen(_service_url(port) + path, timeout=2.5) as response:
-        return json.loads(response.read().decode("utf-8"))
-
-
-def _service_port_open(port: int) -> bool:
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.7):
-            return True
-    except OSError:
+    response = request(port, workspace, "/api/service/shutdown", method="POST")
+    if not response or response.get("ok") is not True:
         return False
-
-
-def _service_pids(port: int) -> list[int]:
-    pids = []
-    pid_file = _service_pid_path(port)
-    try:
-        pids.append(int(pid_file.read_text(encoding="utf-8").strip()))
-    except (OSError, ValueError):
-        pass
-    # A service started manually has no PID file; locate only the listener on
-    # the requested local port rather than killing every NeuroDaily process.
-    try:
-        result = subprocess.run(["lsof", "-ti", f"tcp:{port}"], capture_output=True,
-                                text=True, timeout=5)
-        pids.extend(int(value) for value in result.stdout.split() if value.isdigit())
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    return list(dict.fromkeys(pids))
-
-
-def _service_stop(port: int) -> bool:
-    pids = _service_pids(port)
-    for pid in pids:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
     deadline = time.monotonic() + 10
-    while pids and time.monotonic() < deadline and _service_port_open(port):
+    while time.monotonic() < deadline:
+        if load_workspace(port) != workspace:
+            return True
         time.sleep(0.2)
-    for pid in pids:
-        try:
-            os.kill(pid, 0)
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
-    try:
-        _service_pid_path(port).unlink(missing_ok=True)
-    except OSError:
-        pass
-    return not _service_port_open(port)
+    return not port_open(port)
 
 
-def _service_start(args) -> int:
-    port = int(args.port)
-    if _service_port_open(port):
-        print(f"[neurodaily] service already running at {_service_url(port)}")
-        return 0
-    config_path = getattr(args, "config", None)
+def _service_start(port: int, config_path: str) -> int:
+    from .workspace_service import active_workspace
+
     output = Path(DEFAULT_DIRS["output"])
     output.mkdir(parents=True, exist_ok=True)
     log_path = output / f"webapp-{port}.log"
-    command = [sys.executable, "-m", "neurodaily", "web", "--port", str(port), "--no-open"]
-    if config_path:
-        command += ["--config", str(config_path)]
-    log = log_path.open("ab")
-    process = subprocess.Popen(command, cwd=str(ROOT), stdout=log, stderr=subprocess.STDOUT,
-                               start_new_session=True)
-    _service_pid_path(port).write_text(str(process.pid), encoding="utf-8")
+    command = [sys.executable, "-m", "neurodaily", "web", "--port", str(port),
+               "--no-open", "--config", config_path]
+    with log_path.open("ab") as log:
+        process = subprocess.Popen(command, cwd=str(ROOT), stdout=log, stderr=subprocess.STDOUT,
+                                   start_new_session=True)
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         if process.poll() is not None:
             print(f"[neurodaily] service exited during startup; see {log_path}")
             return 1
-        if _service_port_open(port):
+        workspace = active_workspace(port)
+        if workspace and workspace.pid == process.pid and workspace.config == config_path:
             print(f"[neurodaily] service started at {_service_url(port)} (pid {process.pid})")
             print(f"[neurodaily] log: {log_path}")
             return 0
@@ -847,51 +842,73 @@ def _service_start(args) -> int:
     return 1
 
 
-def _service_pause(args, paused: bool) -> int:
-    cfg = Config.load(getattr(args, "config", None))
-    cfg.scheduled["paused"] = paused
-    cfg.save(getattr(args, "config", None))
-    state = "paused" if paused else "resumed"
-    print(f"[neurodaily] scheduled search and email {state}")
-    return 0
-
-
 def cmd_service(args) -> int:
+    from .workspace_service import active_workspace, port_open, request
+
     action = args.service_action
+    port = args.port
+    workspace = active_workspace(port)
+    supplied = getattr(args, "config", None)
+    selected = str(Path(supplied or Config.default_path()).expanduser().resolve())
+    if workspace and (supplied or action == "start") and selected != workspace.config:
+        print(f"[neurodaily] port {port} is running a different configuration", file=sys.stderr)
+        return 1
+    if not workspace and port_open(port):
+        print(f"[neurodaily] port {port} is occupied by a service this CLI cannot manage", file=sys.stderr)
+        return 1
     if action == "start":
-        return _service_start(args)
-    if action == "stop":
-        ok = _service_stop(int(args.port))
-        print(f"[neurodaily] service {'stopped' if ok else 'could not be stopped'}")
-        return 0 if ok else 1
-    if action == "restart":
-        _service_stop(int(args.port))
-        return _service_start(args)
-    if action == "pause":
-        return _service_pause(args, True)
-    if action == "resume":
-        return _service_pause(args, False)
-    if action == "status":
-        port = int(args.port)
-        running = _service_port_open(port)
-        cfg = Config.load(getattr(args, "config", None))
-        paused = bool((cfg.scheduled or {}).get("paused"))
-        print(f"[neurodaily] service: {'running' if running else 'stopped'} ({_service_url(port)})")
-        print(f"[neurodaily] scheduled retrieval/email: {'paused' if paused else 'active'}")
-        if running:
+        if workspace is None:
+            return _service_start(port, selected)
+        print(f"[neurodaily] service already running at {_service_url(port)}")
+        return 0
+    if action in {"stop", "restart"}:
+        if workspace and not _service_stop(port, workspace):
+            print("[neurodaily] the workspace did not confirm shutdown", file=sys.stderr)
+            return 1
+        if action == "restart":
+            if not workspace and not supplied and port != 8031:
+                print("[neurodaily] specify --config to restart an offline workspace on a custom port", file=sys.stderr)
+                return 1
+            return _service_start(port, workspace.config if workspace else selected)
+        print("[neurodaily] service stopped")
+        return 0
+    if action in {"pause", "resume"}:
+        if workspace:
+            response = request(port, workspace, f"/api/service/{action}", method="POST")
+            if not response or response.get("ok") is not True:
+                print("[neurodaily] the workspace did not confirm the scheduler change", file=sys.stderr)
+                return 1
+        else:
+            if not supplied and port != 8031:
+                print("[neurodaily] specify --config for an offline workspace on a custom port", file=sys.stderr)
+                return 1
             try:
-                status = _service_json(port, "/api/launchd/status")
-                print(f"[neurodaily] scheduler: {status.get('backend')} / {status.get('state')} / "
-                      f"{status.get('schedule') or '—'}")
-                if status.get("next_run"):
-                    print(f"[neurodaily] next run: {status['next_run']}")
-                search = _service_json(port, "/api/search/status").get("search") or {}
-                print(f"[neurodaily] current task: #{search.get('id', '—')} / "
-                      f"{search.get('status', '—')} / {search.get('phase', '—')}")
-            except Exception as exc:
-                print(f"[neurodaily] status API unavailable: {exc}")
-        return 0 if running else 1
-    return 2
+                cfg = Config.load(selected)
+                version = cfg.version()
+                cfg.scheduled["paused"] = action == "pause"
+                cfg.save(selected, expected_version=version)
+            except (OSError, ValueError) as exc:
+                print(f"[neurodaily] could not update the scheduler: {exc}", file=sys.stderr)
+                return 1
+        print(f"[neurodaily] scheduled search and email {'paused' if action == 'pause' else 'resumed'}")
+        return 0
+    if not workspace:
+        print(f"[neurodaily] service: stopped ({_service_url(port)})")
+        return 1
+    diagnosis = request(port, workspace, "/api/service/diagnose")
+    if diagnosis is None:
+        print("[neurodaily] workspace diagnostics unavailable", file=sys.stderr)
+        return 1
+    print(f"[neurodaily] service: running ({_service_url(port)}, pid {workspace.pid})")
+    scheduler = diagnosis.get("scheduler") or {}
+    print(f"[neurodaily] scheduler: {scheduler.get('backend', '—')} / {scheduler.get('state', '—')} / "
+          f"{scheduler.get('schedule') or '—'}")
+    if scheduler.get("next_run"):
+        print(f"[neurodaily] next run: {scheduler['next_run']}")
+    search = (diagnosis.get("task") or {})
+    print(f"[neurodaily] current task: #{search.get('id', '—')} / "
+          f"{search.get('status', '—')} / {search.get('phase', '—')}")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1045,12 +1062,14 @@ def build_parser() -> argparse.ArgumentParser:
     quality_p.set_defaults(func=cmd_search_quality)
 
     svc_p = sub.add_parser("service", help="manage the background web/scheduler/email service")
-    svc_p.add_argument("--port", type=int, default=8031)
+    svc_p.add_argument("--port", type=_valid_web_port, default=8031)
     svc_p.add_argument("--config", default=argparse.SUPPRESS,
                        help="config path for this instance")
     svc_sub = svc_p.add_subparsers(dest="service_action", required=True)
     for action in ("start", "stop", "restart", "pause", "resume", "status"):
-        svc_sub.add_parser(action)
+        action_parser = svc_sub.add_parser(action)
+        action_parser.add_argument("--port", type=_valid_web_port, default=argparse.SUPPRESS)
+        action_parser.add_argument("--config", default=argparse.SUPPRESS)
     svc_p.set_defaults(func=cmd_service)
 
     mcp_p = sub.add_parser("mcp", help="serve local read-only search evidence over MCP stdio")
@@ -1075,6 +1094,12 @@ def main(argv: list[str] | None = None) -> int:
         args.config = profile_path(profile)
         if not os.path.isfile(args.config):
             parser.error(f"profile not found: {profile}")
+    if args.config and args.cmd in {"run", "demo", "history", "mcp", "mail", "export"}:
+        from .workspace_state import workspace_state
+
+        args.config = str(Path(args.config).expanduser().resolve())
+        with workspace_state(Path(args.config)):
+            return args.func(args)
     return args.func(args)
 
 

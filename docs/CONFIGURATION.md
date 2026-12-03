@@ -339,7 +339,8 @@ neurodaily config describe
 |---|---|---|
 | `windows.daily_paper_hours` | `36` | 定时任务只保留最近 36 小时的论文 |
 | `windows.manual_paper_hours` | `240` | 手动 `run --mode manual` / Run now 的默认论文窗口 |
-| `windows.trials_hours` | `168` | 临床试验窗口 |
+| `windows.daily_trials_hours` | `36` | 定时检索临床试验窗口（小时） |
+| `windows.trials_hours` | `168` | 手动检索临床试验及学术会议窗口（小时） |
 | `windows.funding_hours` | `168` | Funding 窗口 |
 | `windows.news_hours` | `36` | 新闻/政策窗口 |
 | `output.seen_dedup` | `false` | 是否隐藏前一天已出现条目 |

@@ -10,12 +10,12 @@ import hashlib
 import json
 from pathlib import Path
 
-from ..config import DEFAULT_DIRS
+from ..workspace_state import runtime_output_dir
 from .http import get
 
 
 def _cache_dir() -> Path:
-    return Path(DEFAULT_DIRS["output"]) / "rss_cache"
+    return runtime_output_dir() / "rss_cache"
 
 
 def _cache_path(url: str) -> Path:

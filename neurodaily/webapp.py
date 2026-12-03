@@ -66,7 +66,7 @@ def _cfg_with_hours(cfg: Config, hours: int) -> Config:
     w = dict(c.windows or {})
     # A manual run override applies to every category: papers, trials,
     # funding, industry and news all use the entered window.
-    for key in ("daily_paper_hours", "manual_paper_hours", "trials_hours",
+    for key in ("daily_paper_hours", "manual_paper_hours", "daily_trials_hours", "trials_hours",
                 "funding_hours", "news_hours"):
         w[key] = hours
     w["other_lookback_days"] = max(1, math.ceil(hours / 24))
@@ -191,7 +191,7 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
             html = refresh_saved_research_map(html, report_language)
         if settings_link:
             html = html.replace("</body>", DASHBOARD_SETTINGS_LINK + "</body>", 1)
-        html, feedback = attach_controls(html, path, _cfg().profile)
+        html, feedback = attach_controls(html, path, cfg.profile)
         return _report_response(html, localize=ui or settings_link, feedback=feedback,
                                 language=report_language)
 
@@ -224,9 +224,9 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
     @app.get("/desktop", response_class=HTMLResponse)
     def desktop_workspace():
         cfg = _cfg()
-        latest = task_runs.latest(profile=cfg.profile)
+        latest = next(iter(hist.list_runs(limit=1, profile=cfg.profile)), None)
         after = latest["id"] if latest else 0
-        if latest and latest["status"] == "running":
+        if latest and (latest["status"] == "running" or (latest["status"] == "completed" and not latest["report_path"])):
             after -= 1
         report = _latest_report(cfg, include_demo=False)
         date = _saved_report_date(report) if report else ""
@@ -234,7 +234,8 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
 
     @app.get("/api/ui/reports")
     def api_workspace_reports(after: int = 0):
-        return JSONResponse({"reports": task_runs.reports_since(after, profile=_cfg().profile)},
+        cfg = _cfg()
+        return JSONResponse({"reports": task_runs.reports_since(after, profile=cfg.profile, output=Path(cfg.output_dir()))},
                             headers={"Cache-Control": "no-store"})
 
     @app.get("/", response_class=HTMLResponse)
@@ -628,13 +629,27 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
         # sanitize
         base = os.path.basename(filename)
         path = os.path.join(cfg.output_dir(), base)
-        if not os.path.exists(path):
+        if Path(base).suffix.lower() not in {".html", ".htm"} or not os.path.isfile(path):
             return HTMLResponse("<h3>report not found</h3>", status_code=404)
         return _report(path, ui, settings_link=True)
 
     @app.get("/settings", response_class=HTMLResponse)
     def settings_page():
         return _page(SETTINGS_HTML)
+
+    @app.get("/agent", response_class=HTMLResponse)
+    def agent_page():
+        from .optimization_ui import OPTIMIZATION_HEAD, OPTIMIZATION_WORKBENCH
+
+        return _page(f"""<!doctype html>
+<html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NeuroDaily · Agent 工作台</title>
+{_css()}{OPTIMIZATION_HEAD}</head><body>
+<main class="wrap optimization-page">
+<p><a href="/settings">返回设置</a></p>
+{OPTIMIZATION_WORKBENCH}
+</main></body></html>""")
 
     @app.get("/archive", response_class=HTMLResponse)
     def archive_page():
@@ -1070,16 +1085,25 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
         output = Path(cfg.output_dir())
         task = task_runs.latest(profile=cfg.profile, ready=True)
         task_path = Path(task["report_file"]).absolute() if task else None
-        indexed = {task_path} if task_path else set()
-        # CLI and launchd history can identify reports predating the profile meta tag.
-        for run in hist.list_runs(profile=cfg.profile):
+        indexed = {task_path: task["started_at"]} if task_path else {}
+        for run in reversed(hist.list_runs(profile=cfg.profile)):
             name = run.get("report_path")
-            if not run.get("task") and name and Path(name).name == name:
-                indexed.add((output / name).absolute())
-        candidates = indexed | {path.absolute() for path in output.glob("*.html")}
+            saved_task = run.get("task") or {}
+            if saved_task.get("report_ready") and saved_task.get("report_file"):
+                indexed[Path(saved_task["report_file"]).absolute()] = run["started_at"]
+            elif not saved_task and name and Path(name).name == name:
+                indexed[(output / name).absolute()] = run["started_at"]
+
+        def report_time(path):
+            try:
+                return datetime.fromisoformat(indexed[path]).timestamp()
+            except (KeyError, TypeError, ValueError):
+                return path.stat().st_mtime
+
+        candidates = indexed.keys() | {path.absolute() for path in output.glob("*.html")}
         files = sorted((f for f in candidates if f.is_file()
                         and f.name not in {"last_email_attachment.html", "history.html"}),
-                       key=lambda f: (f != task_path, -f.stat().st_mtime))
+                       key=report_time, reverse=True)
         demo = None
         for file in files:
             text = header(file)
@@ -1187,8 +1211,9 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
     def api_service_pause():
         try:
             cfg = _cfg()
+            version = cfg.version()
             cfg.scheduled["paused"] = True
-            cfg.save(config_path)
+            cfg.save(config_path, expected_version=version)
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         return JSONResponse({"ok": True, "paused": True})
@@ -1197,8 +1222,9 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
     def api_service_resume():
         try:
             cfg = _cfg()
+            version = cfg.version()
             cfg.scheduled["paused"] = False
-            cfg.save(config_path)
+            cfg.save(config_path, expected_version=version)
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         return JSONResponse({"ok": True, "paused": False})

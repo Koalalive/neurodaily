@@ -10,7 +10,6 @@ from http.client import HTTPException
 import ipaddress
 import json
 import os
-from pathlib import Path
 import re
 import sqlite3
 import unicodedata
@@ -18,7 +17,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from .config import DEFAULT_DIRS
+from .workspace_state import runtime_output_dir
 from .digest import DigestResult, _SECTION_BY_KIND
 from .records import record_ids
 
@@ -201,7 +200,7 @@ CREATE INDEX IF NOT EXISTS archive_pending ON archive_records(fts_synced) WHERE 
 
 
 def _db_path():
-    return Path(DEFAULT_DIRS["output"]) / "archive.db"
+    return runtime_output_dir() / "archive.db"
 
 
 def _connect(path):

@@ -107,7 +107,7 @@ def _windows(config: Config, mode: str) -> tuple[dict, int]:
     daily = mode == "daily"
     return {
         "paper": hours("daily_paper_hours" if daily else "manual_paper_hours", 36 if daily else 240),
-        "trial": hours("trials_hours", 168),
+        "trial": hours("daily_trials_hours" if daily else "trials_hours", 36 if daily else 168),
         "conference": hours("trials_hours", 168),
         "funding": hours("funding_hours", 36),
         "industry": hours("funding_hours", 36),

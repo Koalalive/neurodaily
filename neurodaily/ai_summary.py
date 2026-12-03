@@ -496,13 +496,15 @@ def _write_cache(path: str, text: str, model: str, refs: dict | None = None) -> 
 
 
 def _chat_request(base_url: str, model: str, key: str, messages: list[dict],
-                  max_tokens: int, timeout: int, *, purpose: str = "other",
+                  max_tokens: int | None, timeout: int, *, purpose: str = "other",
                   run_id: int | None = None, profile: str | None = None,
                   temperature: float = 0.4, response_format: dict | None = None,
                   optimization_context: dict | None = None) -> dict:
     base_url = _api_base(base_url)
     url = base_url + "/chat/completions"
-    request = {"model": model, "temperature": temperature, "max_tokens": max_tokens, "messages": messages}
+    request = {"model": model, "temperature": temperature, "messages": messages}
+    if max_tokens is not None:
+        request["max_tokens"] = max_tokens
     if response_format is not None:
         request["response_format"] = response_format
     try:
@@ -535,11 +537,13 @@ def _chat_request(base_url: str, model: str, key: str, messages: list[dict],
         response.raise_for_status()
         status = "invalid_response"
         body = response.json()
-        message = body["choices"][0]["message"]
+        choice = body["choices"][0]
+        message = choice["message"]
         if not isinstance(message, dict):
             raise ValueError("Invalid chat response")
         status = "success"
-        return message
+        finish = choice.get("finish_reason")
+        return {**message, "finish_reason": finish} if isinstance(finish, str) else message
     except httpx.HTTPStatusError as exc:
         status = "http_error"
         response = exc.response

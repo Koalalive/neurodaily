@@ -7,9 +7,8 @@ import hashlib
 import json
 from functools import lru_cache
 from importlib.resources import files
-from pathlib import Path
 
-from .config import DEFAULT_DIRS
+from .workspace_state import runtime_output_dir
 from .digest import DigestResult
 from .geography import locate_items
 from .models import Item
@@ -49,7 +48,7 @@ def enrich_geography(result: DigestResult) -> bool:
     base = ai_summary._api_base(cfg["base_url"])
     model = cfg["model"]
     cache_key = hashlib.sha256(json.dumps([base, model]).encode()).hexdigest()
-    cache_dir = Path(DEFAULT_DIRS["output"], "geography_cache", cache_key)
+    cache_dir = runtime_output_dir() / "geography_cache" / cache_key
     concurrency = max(1, min(16, int(settings.get("geo_concurrency") or 4)))
     mapped = _index(result)
     # News/policy feeds often carry only a headline. Fetch the article text so the

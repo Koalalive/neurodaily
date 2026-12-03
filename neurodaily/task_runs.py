@@ -299,17 +299,28 @@ def latest(*, profile: str | None = None, ready: bool = False) -> dict | None:
     return json.loads(row[0]) if row else None
 
 
-def reports_since(after: int, *, profile: str | None = None) -> list[dict]:
+def reports_since(after: int, *, profile: str, output: Path) -> list[dict]:
     history.init_db()
+    reports = []
     with history._LOCK, closing(history._connect()) as conn:
-        condition = " AND profile=?" if profile is not None else ""
-        args = (after, profile) if profile is not None else (after,)
-        rows = conn.execute("SELECT task FROM search_history WHERE id>? AND checkpoint IS NOT NULL "
-                            f"AND report_path IS NOT NULL AND task IS NOT NULL{condition} ORDER BY id LIMIT 100",
-                            args).fetchall()
-    return [{**{key: task[key] for key in ("id", "status", "report_ready")},
-             "report_revision": task.get("report_revision", 1)}
-            for row in rows if (task := json.loads(row[0]))["report_ready"]]
+        rows = conn.execute("""SELECT id, status, report_path, task FROM search_history
+            WHERE id>? AND profile=? AND report_path <> '' AND
+            ((task IS NOT NULL AND checkpoint IS NOT NULL) OR (task IS NULL AND status='completed'))
+            ORDER BY id""", (after, profile))
+        for row in rows:
+            task = json.loads(row["task"]) if row["task"] else None
+            if task:
+                if not task.get("report_ready") or not Path(task["report_file"]).is_file():
+                    continue
+            else:
+                name = row["report_path"]
+                if Path(name).name != name or not (output / name).is_file():
+                    continue
+            reports.append({"id": row["id"], "status": row["status"], "report_ready": True,
+                            "report_revision": task.get("report_revision", 1) if task else 1})
+            if len(reports) == 100:
+                break
+    return reports
 
 
 def archived_run_ids(profile: str) -> list[int]:

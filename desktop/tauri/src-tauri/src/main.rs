@@ -326,6 +326,24 @@ fn main() {
                 if let Some(stdout) = stdout {
                     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                         if let Some(port) = line
+                            .strip_prefix("NEURODAILY_BIND_ERROR=")
+                            .and_then(|port| port.trim().parse::<u16>().ok())
+                        {
+                            let message = if port == 0 {
+                                "无法为 NeuroDaily 预留本机端口。".to_string()
+                            } else {
+                                format!("无法预留本机端口 {port}。请确认该端口可用后重新打开 NeuroDaily。")
+                            };
+                            let h = handle.clone();
+                            let _ = handle.run_on_main_thread(move || {
+                                h.dialog()
+                                    .message(message)
+                                    .title("NeuroDaily 启动失败")
+                                    .kind(MessageDialogKind::Error)
+                                    .show(|_| {});
+                            });
+                        }
+                        if let Some(port) = line
                             .strip_prefix("NEURODAILY_PORT=")
                             .and_then(|port| port.trim().parse::<u16>().ok())
                             .filter(|port| *port != 0)

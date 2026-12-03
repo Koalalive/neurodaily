@@ -13,7 +13,7 @@ import sqlite3
 from threading import Lock
 from urllib.parse import urlsplit, urlunsplit
 
-from .config import DEFAULT_DIRS
+from .workspace_state import runtime_output_dir
 
 PURPOSES = ("summary", "connection_test", "geolocation", "search_optimization", "other")
 GEO_CONCURRENCY_DEFAULT = 4
@@ -56,7 +56,7 @@ CREATE INDEX IF NOT EXISTS optimization_calls_by_run ON optimization_calls(optim
 
 
 def _db_path() -> Path:
-    return Path(DEFAULT_DIRS["output"]) / "api_billing.db"
+    return runtime_output_dir() / "api_billing.db"
 
 
 @contextmanager

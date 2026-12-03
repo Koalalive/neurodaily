@@ -269,7 +269,9 @@ class Config:
         }
 
     def output_dir(self) -> str:
-        return self.output.get("dir") or DEFAULT_DIRS["output"]
+        from .workspace_state import report_output_dir
+
+        return report_output_dir(self.output.get("dir"))
 
     # ----------------------------------------------------- derived queries
     def active_disciplines(self) -> list[Discipline]:
@@ -573,6 +575,7 @@ def DEFAULT_CONFIG() -> Config:
     windows = {
         "daily_paper_hours": 36,
         "manual_paper_hours": 240,
+        "daily_trials_hours": 36,
         "trials_hours": 168,
         "funding_hours": 168,
         "news_hours": 36,

@@ -1,4 +1,4 @@
-import {t} from './workbench-copy.js';
+import {t} from './workbench-copy.js?v=5';
 
 export const categories = ['all', 'paper', 'trial', 'news', 'industry', 'conference'];
 const categoryMap = {
@@ -6,8 +6,10 @@ const categoryMap = {
   news: 'news', policy: 'news', news_policy: 'news', funding: 'industry', industry: 'industry',
   drug: 'industry', device: 'industry', conference: 'conference',
 };
+export const evidenceCategory = kind => categoryMap[kind] || 'all';
 const metrics = [
-  ['recall', 'recall'], ['information_gain', 'novel'], ['false_positives', 'falsePositives'],
+  ['relevant_records', 'relevantRecords'], ['recall', 'recall'], ['information_gain', 'novel'],
+  ['false_positives', 'falsePositives'],
   ['cost', 'cost'], ['request_count', 'requests'], ['tokens', 'tokens'], ['elapsed_seconds', 'elapsed'],
 ];
 
@@ -40,6 +42,93 @@ function detail(label, open = false) {
   return node;
 }
 
+let recentReport;
+
+function readReportCards(id) {
+  if (recentReport?.id === id) return recentReport.cards;
+  const cards = fetch(`/history/${id}/report`, {cache: 'no-store'}).then(async response => {
+    if (!response.ok) throw new Error('Report unavailable');
+    const template = document.createElement('template');
+    template.innerHTML = await response.text();
+    return new Map(Array.from(template.content.querySelectorAll('[data-report-record]'),
+      marker => [marker.dataset.reportRecord, marker.closest('details.card')]));
+  });
+  recentReport = {id, cards};
+  cards.catch(() => { if (recentReport?.cards === cards) recentReport = undefined; });
+  return cards;
+}
+
+function copyReportText(node) {
+  if (node.nodeType === Node.TEXT_NODE) return document.createTextNode(node.textContent);
+  if (node.nodeName === 'A') return textLink(node.textContent, node.getAttribute('href'));
+  const tag = node.nodeName.toLowerCase();
+  if (!['div', 'p', 'ul', 'li', 'span', 'b', 'strong', 'br'].includes(tag)) return '';
+  const copy = element(tag);
+  copy.append(...Array.from(node.childNodes, copyReportText));
+  return copy;
+}
+
+function recordDisclosure(row) {
+  const id = row.report_run_id;
+  const key = row.report_record_key;
+  const fromReport = Number.isSafeInteger(id) && id > 0 && /^[0-9a-f]{64}$/.test(key || '');
+  const values = row.details || {};
+  const local = element('div');
+  const summary = values.summary || row.summary;
+  if (summary) local.append(element('p', summary));
+  const fields = [['authors', values.authors], ['corresponding', values.corresponding],
+    ['affiliations', values.affiliations], ['journal', values.journal || row.journal],
+    ['trialStatus', values.trial_status || row.trial_status], ['date', row.date], ['source', row.source],
+    ['matchedRules', row.matched_rules?.join(' · ')]];
+  for (const [label, value] of fields) {
+    if (value) {
+      const line = element('p');
+      line.append(element('strong', t(label) + ' · '), String(value));
+      local.append(line);
+    }
+  }
+  const identifiers = [values.doi && `DOI ${values.doi}`, ...(values.tags || row.tags || [])].filter(Boolean);
+  if (identifiers.length) local.append(element('p', identifiers.join(' · ')));
+  if (!fromReport && !local.childNodes.length) return null;
+  const disclosure = detail(t('recordDetails'));
+  disclosure.className = 'optimization-record-details';
+  disclosure.dataset.recordDetail = key || row.ids?.[0] || row.title;
+  if (!local.childNodes.length) local.append(element('p', t('recordDetailsUnavailable'), 'optimization-muted'));
+  disclosure.append(local);
+  const caption = disclosure.firstChild;
+  let loaded = false;
+  disclosure.addEventListener('toggle', async () => {
+    caption.textContent = t(disclosure.open ? 'hideRecordDetails' : 'recordDetails');
+    if (!disclosure.open || !fromReport || loaded) return;
+    loaded = true;
+    try {
+      const card = (await readReportCards(id)).get(key);
+      if (!card) return;
+      const metadata = Array.from(card.querySelectorAll('summary .meta > *'), node => node.textContent.trim());
+      const body = card.querySelectorAll('.card-body > .summary, .card-body > .byline, .card-body > .evidence');
+      if (metadata.length || body.length) {
+        local.replaceChildren(element('p', metadata.join(' · '), 'optimization-muted'), ...Array.from(body, copyReportText));
+      }
+    } catch {
+      loaded = false; // Cached metadata stays readable. Reopening retries the saved report.
+    }
+  });
+  return disclosure;
+}
+
+function setRecordLabel(controls, label) {
+  const [relevant, irrelevant] = controls.children;
+  relevant.setAttribute('aria-pressed', String(label === true));
+  irrelevant.setAttribute('aria-pressed', String(label === false));
+}
+
+export function refreshRecordLabels(container, labels) {
+  for (const controls of container.querySelectorAll('[data-record-ids]')) {
+    const ids = JSON.parse(controls.dataset.recordIds);
+    setRecordLabel(controls, ids.map(id => labels[id]).find(value => typeof value === 'boolean'));
+  }
+}
+
 function recordList(rows, mark, labels) {
   const list = element('ul', null, 'optimization-records');
   for (const row of rows) {
@@ -47,30 +136,34 @@ function recordList(rows, mark, labels) {
     item.append(textLink(row.title || row.ids?.[0] || t('record'), row.url));
     const status = [row.date, row.status ? t(row.status) : '', ...(row.missing_fields || [])].filter(Boolean);
     if (status.length) item.append(element('div', status.join(' · '), 'optimization-muted'));
+    if (row.label_requirement) item.append(element('div', t(row.label_requirement), 'optimization-muted'));
     if (mark && Array.isArray(row.ids) && row.ids.length) {
       const controls = element('div', null, 'optimization-actions');
+      controls.dataset.recordIds = JSON.stringify(row.ids);
+      let saving = false;
       for (const relevant of [true, false]) {
         const button = element('button', t(relevant ? 'relevant' : 'irrelevant'));
         button.type = 'button';
-        const label = row.ids.map(id => labels?.[id]).find(value => typeof value === 'boolean');
-        button.setAttribute('aria-pressed', String(label === relevant));
         button.addEventListener('click', async () => {
-          for (const control of controls.children) control.disabled = true;
+          if (saving) return;
+          saving = true;
+          for (const control of controls.children) control.setAttribute('aria-disabled', 'true');
           try {
             const date = (row.available_on || row.date || '').slice(0, 10);
-            const saved = await mark(row.ids, relevant, /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : undefined);
-            if (saved) {
-              controls.children[0].setAttribute('aria-pressed', String(relevant));
-              controls.children[1].setAttribute('aria-pressed', String(!relevant));
-            }
+            const saved = await mark(row.ids, relevant, /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : undefined, button);
+            if (saved) setRecordLabel(controls, relevant);
           } finally {
-            for (const control of controls.children) control.disabled = false;
+            saving = false;
+            for (const control of controls.children) control.removeAttribute('aria-disabled');
           }
         });
         controls.append(button);
       }
+      setRecordLabel(controls, row.ids.map(id => labels?.[id]).find(value => typeof value === 'boolean'));
       item.append(controls);
     }
+    const disclosure = recordDisclosure(row);
+    if (disclosure) item.append(disclosure);
     list.append(item);
   }
   return list;
@@ -97,8 +190,13 @@ function pluralCount(count, key) {
   return count == null ? '' : t(key, {count});
 }
 
-export function renderEvidence(evidence, attributions, checks, category, mark, labels) {
+export function renderEvidence(evidence, attributions, checks, category, mark, labels, selectedRecord) {
   const fragment = document.createDocumentFragment();
+  if (selectedRecord) {
+    const selected = detail(t('selectedReportRecord'), true);
+    selected.append(recordList([selectedRecord], mark, labels));
+    fragment.append(selected);
+  }
   for (const source of evidence) {
     if (!matchesCategory(category, sourceCategories(source))) continue;
     const name = source.source || source.title || t('source');
@@ -163,42 +261,89 @@ export function renderEvidence(evidence, attributions, checks, category, mark, l
   return fragment;
 }
 
-export function renderTrialDiagnostics(trials, category, mark, labels, readPage, pages) {
+export function renderTrialDiagnostics(trials, category, mark, labels, readPage, pages, needsLabel, redraw) {
   const fragment = document.createDocumentFragment();
   for (const trial of trials) {
-    const node = detail([t(trial.phase), trial.title].filter(Boolean).join(' · '));
+    const needsLabels = needsLabel(trial);
+    const node = detail([t(trial.phase), trial.title].filter(Boolean).join(' · '), needsLabels);
+    if (needsLabels) node.dataset.labelTrial = 'true';
     if (trial.reasons?.length) node.append(element('p', trial.reasons.map(reason => t(reason)).join(' '), 'optimization-muted'));
-    for (const [direction, label] of [['added', 'added'], ['lost', 'removed']]) {
-      const total = trial[direction + '_count'];
+    const directions = needsLabels ? [['needed', 'labelsNeeded'], ['added', 'added'], ['lost', 'removed']]
+      : [['added', 'added'], ['lost', 'removed']];
+    for (const [direction, label] of directions) {
+      const total = trial[direction === 'needed' ? 'unjudged_count' : direction + '_count'];
       if (!total) continue;
       const key = [trial.phase, trial.id, direction].join(':');
-      const rows = pages.get(key) || [];
+      const page = pages.get(key) || {rows: [], total, loading: false};
       const records = element('div');
       const button = element('button');
       button.type = 'button';
+      button.dataset.direction = direction;
+      button.disabled = page.loading;
       function renderRows() {
-        records.replaceChildren(recordList(rows.filter(row => matchesCategory(category, [categoryMap[row.kind]])), mark, labels));
-        button.textContent = t(rows.length ? 'moreRecords' : 'showRecords');
-        button.hidden = rows.length >= total;
+        const visible = page.rows.filter(row => direction === 'needed' ||
+          matchesCategory(category, [categoryMap[row.kind]]));
+        records.replaceChildren(...(visible.length ? [recordList(visible, mark, labels)] : []));
+        button.textContent = t(page.rows.length ? 'moreRecords' : 'showRecords');
+        button.hidden = page.rows.length >= page.total;
       }
       button.addEventListener('click', async () => {
+        if (page.loading) return;
+        page.loading = true;
+        pages.set(key, page);
         button.disabled = true;
         try {
-          const result = await readPage(trial, direction, rows.length);
-          if (result) {
-            rows.push(...result.records);
-            pages.set(key, rows);
-            renderRows();
+          const result = await readPage(trial, direction, page.rows.length);
+          if (result && pages.get(key) === page) {
+            page.rows.push(...result.records);
+            page.total = result.total ?? total;
           }
         } finally {
-          button.disabled = false;
+          page.loading = false;
+          if (pages.get(key) === page) redraw(button);
         }
       });
       renderRows();
-      node.append(element('p', `${t(label)} · ${total}`), records, button);
+      const heading = element('p', `${t(label)} · ${page.total}`);
+      node.append(heading, records, button);
     }
     fragment.append(node);
   }
+  return fragment;
+}
+
+// The plan is a server-compiled preview. Display only its public fields.
+export function renderPlan(plan) {
+  const fragment = document.createDocumentFragment();
+  const constraints = plan.locked_constraints || {};
+  const windowRange = plan.evidence_window || {};
+  const formal = plan.formal_windows || {};
+  const budget = plan.budget || {};
+  const list = element('dl', null, 'optimization-plan-list');
+  const row = (label, value) => { if (value) list.append(element('dt', t(label)), element('dd', value)); };
+  row('planGoal', plan.objective);
+  row('baseline', [plan.profile, (plan.profile_revision || plan.base_version || '').slice(0, 12)].filter(Boolean).join(' · '));
+  row('planLocked', (constraints.protected_settings || []).map(key => t(`locked_${key}`)).join(' · '));
+  row('planJournals', (constraints.journals || []).join(' · '));
+  row('planSources', (plan.sources || []).map(source => source.name + (source.enabled ? '' : ` (${t('sourceComparisonOnly')})`)).join(' · '));
+  row('planExcluded', (plan.uncaptured_sources || []).join(' · '));
+  row('planBudget', t('planBudgetValues', {rounds: budget.rounds, sources: budget.source_limit,
+    requests: budget.online_requests, seconds: budget.online_seconds}));
+  row('modelOutputLimit', budget.model_max_tokens == null ? t('modelOutputProviderDefault') :
+    t('modelOutputTokens', {tokens: budget.model_max_tokens}));
+  row('useReportFeedback', plan.report_feedback?.enabled ?
+    t('reportFeedbackCount', {count: plan.report_feedback.count}) : t('reportFeedbackOff'));
+  row('planAssessment', windowRange.start && windowRange.end && `${windowRange.start} → ${windowRange.end}`);
+  row('development', windowRange.start && windowRange.development_end && `${windowRange.start} → ${windowRange.development_end}`);
+  row('holdout', windowRange.holdout_start && windowRange.end && `${windowRange.holdout_start} → ${windowRange.end}`);
+  const formatHours = windows => Object.entries(windows || {}).map(([kind, hours]) =>
+    t(kind) + ' ' + t('planHours', {hours})).join(' · ');
+  row('planFormalDaily', formatHours(formal.daily_hours));
+  row('planFormalManual', formatHours(formal.manual_hours));
+  row('planOtherLookback', formal.other_lookback_hours != null && t('planHours', {hours: formal.other_lookback_hours}));
+  row('tradeoffs', t(plan.allow_tradeoffs ? 'tradeoffsAllowed' : 'tradeoffsDisabled'));
+  if (plan.handoff) row('handoffLabel', [plan.handoff.history_run_id, plan.handoff.source, plan.handoff.record_title].filter(Boolean).join(' · '));
+  fragment.append(list, element('p', t('planConfirmation'), 'optimization-muted'));
   return fragment;
 }
 
@@ -210,14 +355,16 @@ function formatMetric(value, key, delta = false) {
     maximumFractionDigits: 2,
     signDisplay: delta ? 'exceptZero' : 'auto',
   });
-  if (key === 'recall' && delta) return formatter.format(value * 100) + ' pp';
+  if (key === 'recall' && delta) return formatter.format(value * 100) + ' ' + t('percentagePoints');
   return formatter.format(value);
 }
 
-function candidateSources(rows) {
+function candidateSources(rows, candidateKey) {
   const group = detail(t('sourceBreakdown'));
-  for (const row of rows) {
+  group.dataset.reviewSection = `${candidateKey}:sources`;
+  for (const [index, row] of rows.entries()) {
     const block = detail(row.source || t('source'));
+    block.dataset.reviewSection = `${candidateKey}:sources:${index}`;
     const reference = row.citation?.url || row.citation;
     if (reference) block.append(textLink(row.citation?.title || row.source || t('source'), reference));
     for (const side of ['baseline', 'candidate']) {
@@ -234,7 +381,7 @@ function candidateSources(rows) {
   return group;
 }
 
-export function renderReview(run, onAccept, mark, labels) {
+export function renderReview(run, onAccept, mark, labels, modelSummary) {
   const fragment = document.createDocumentFragment();
   if (run?.id && /^[0-9a-f]{32}$/.test(run.id)) {
     const billing = element('a', t('runBilling'));
@@ -242,6 +389,19 @@ export function renderReview(run, onAccept, mark, labels) {
     billing.target = '_blank';
     billing.rel = 'noopener noreferrer';
     fragment.append(billing);
+  }
+  if (modelSummary?.calls > 0) {
+    const number = new Intl.NumberFormat(document.documentElement.lang);
+    const totals = t('modelSummaryCalls', {calls: number.format(modelSummary.calls)});
+    const tokens = modelSummary.total_tokens > 0
+      ? t('modelSummaryTokens', {tokens: number.format(modelSummary.total_tokens)}) : '';
+    const estimate = Object.entries(modelSummary.cost_by_currency || {}).map(([currency, value]) =>
+      value + ' ' + currency).join(' · ');
+    const details = [
+      totals, tokens, estimate && t('modelSummaryCost', {cost: estimate}),
+      modelSummary.unknown_cost_calls > 0 && t('modelSummaryUnknown', {calls: number.format(modelSummary.unknown_cost_calls)}),
+    ];
+    fragment.append(element('p', details.filter(Boolean).join(' · '), 'optimization-muted'));
   }
   const candidates = (run?.candidates || []).filter(candidate => candidate.eligible !== false);
   if (run?.status === 'completed' && !candidates.length && !run.conclusion) {
@@ -255,7 +415,8 @@ export function renderReview(run, onAccept, mark, labels) {
   if (run.status === 'review' && (run.labels_changed || run.evidence_outdated)) {
     fragment.append(element('p', t(run.evidence_outdated ? 'evidenceOutdated' : 'labelsChanged'), 'optimization-muted'));
   }
-  for (const candidate of candidates) {
+  for (const [index, candidate] of candidates.entries()) {
+    const candidateKey = candidate.id || `candidate-${index}`;
     const card = element('article', null, 'optimization-card');
     card.append(element('h5', candidate.title || t('candidate')));
     if (candidate.description) card.append(element('p', candidate.description));
@@ -265,30 +426,50 @@ export function renderReview(run, onAccept, mark, labels) {
     const available = metrics.filter(([key]) => key in data);
     if (available.length) {
       const totals = element('dl', null, 'optimization-metrics');
-      totals.append(element('dt', t('metric')), element('dd', t('candidate')), element('dd', t('delta')));
+      totals.append(element('dt', t('metric')), element('dd', t('baseline')), element('dd', t('candidate')),
+        element('dd', t('delta')));
+      const recallCount = (values) => values.relevant_records == null ? formatMetric(values.relevant_records, 'relevant_records')
+        : [formatMetric(values.relevant_records, 'relevant_records'), values.known_relevant].filter(value => value != null).join('/');
       for (const [key, label] of available) {
         const original = baseline[key];
         const difference = delta[key] ?? (Number.isFinite(original) && Number.isFinite(data[key]) ? data[key] - original : null);
-        const name = element('dt', t(label));
-        name.title = t('baseline') + ' ' + formatMetric(original, key);
-        totals.append(name, element('dd', formatMetric(data[key], key)), element('dd', formatMetric(difference, key, true)));
+        const before = key === 'relevant_records' ? recallCount(baseline) : formatMetric(original, key);
+        const after = key === 'relevant_records' ? recallCount(data) : formatMetric(data[key], key);
+        totals.append(element('dt', t(label)), element('dd', before), element('dd', after),
+          element('dd', formatMetric(difference, key, true)));
       }
-      card.append(totals);
+      card.append(element('p', t('sampleOnly'), 'optimization-muted'), totals);
       if (candidate.details?.cost_basis) card.append(element('p', t('estimatedCost'), 'optimization-muted'));
     }
-    if (candidate.diff) {
-      const changes = detail(t('diff'), true);
-      const text = typeof candidate.diff === 'string' ? candidate.diff : JSON.stringify(candidate.diff, null, 2);
-      changes.append(element('pre', text));
+    const rowGroups = [
+      ['added', candidate.comparison?.added || candidate.added, 'relevantAdds', 'relevant_added_count', 'added_count'],
+      ['removed', candidate.comparison?.lost || candidate.comparison?.removed || candidate.lost,
+        'criticalMisses', 'relevant_lost_count', 'lost_count'],
+    ];
+    for (const [, rows, title, countKey] of rowGroups) {
+      const labeled = (rows || []).filter(row => row.ids?.some(id => labels?.[id] === true));
+      const total = candidate.details?.[countKey];
+      if (total == null && !labeled.length) continue;
+      const count = total == null ? t('visibleExamples', {count: labeled.length}) : String(total);
+      const summary = detail(t(title) + ' · ' + count);
+      summary.dataset.reviewSection = `${candidateKey}:${title}`;
+      if (labeled.length) summary.append(recordList(labeled, mark, labels));
+      card.append(summary);
+    }
+    for (const [key, rows, , , countKey] of rowGroups) {
+      if (!rows?.length) continue;
+      const total = candidate.details?.[countKey] ?? rows.length;
+      const changes = detail(t(key) + ' · ' + (total > rows.length ? `${rows.length}/${total}` : total));
+      changes.dataset.reviewSection = `${candidateKey}:${key}`;
+      changes.append(recordList(rows, mark, labels));
       card.append(changes);
     }
-    if (candidate.details?.sources?.length) card.append(candidateSources(candidate.details.sources));
-    for (const [key, rows] of [['added', candidate.comparison?.added || candidate.added],
-      ['removed', candidate.comparison?.lost || candidate.comparison?.removed || candidate.lost]]) {
-      if (!rows?.length) continue;
-      const total = candidate.details?.[key === 'added' ? 'added_count' : 'lost_count'] ?? rows.length;
-      const changes = detail(t(key) + ' · ' + (total > rows.length ? `${rows.length}/${total}` : total));
-      changes.append(recordList(rows, mark, labels));
+    if (candidate.details?.sources?.length) card.append(candidateSources(candidate.details.sources, candidateKey));
+    if (candidate.diff) {
+      const changes = detail(t('diff'));
+      changes.dataset.reviewSection = `${candidateKey}:diff`;
+      const text = typeof candidate.diff === 'string' ? candidate.diff : JSON.stringify(candidate.diff, null, 2);
+      changes.append(element('pre', text));
       card.append(changes);
     }
     if (run.status === 'review' && candidate.id && !run.labels_changed && !run.evidence_outdated) {

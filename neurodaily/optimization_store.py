@@ -10,10 +10,9 @@ from threading import Lock
 from time import time
 from uuid import uuid4
 
-from .config import DEFAULT_DIRS
+from .workspace_state import runtime_output_dir
 
 _SCHEMA = """
-CREATE TABLE IF NOT EXISTS preferences (scope TEXT PRIMARY KEY, enabled INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS conversations (
   id TEXT PRIMARY KEY, scope TEXT NOT NULL, profile TEXT NOT NULL, created_at TEXT NOT NULL
 );
@@ -41,6 +40,7 @@ CREATE TABLE IF NOT EXISTS network_budgets (
 );
 CREATE TABLE IF NOT EXISTS labelled_records (
   scope TEXT NOT NULL, record_id TEXT NOT NULL, label_id TEXT NOT NULL, relevant INTEGER NOT NULL, report_date TEXT,
+  origin TEXT NOT NULL DEFAULT 'workbench',
   PRIMARY KEY(scope, record_id)
 );
 CREATE TABLE IF NOT EXISTS report_feedback (
@@ -67,7 +67,7 @@ class LabelsChanged(Conflict):
 
 class Store:
     def __init__(self, path: Path | None = None):
-        self.path = path or Path(DEFAULT_DIRS["output"]) / "search_optimization.db"
+        self.path = path or runtime_output_dir() / "search_optimization.db"
         self._schema_lock = Lock()
         self._initialized = False
 
@@ -81,20 +81,28 @@ class Store:
                 with self._schema_lock:
                     if not self._initialized:
                         conn.executescript(_SCHEMA)
+                        self._separate_legacy_feedback(conn)
                         self._initialized = True
             if write:
                 conn.execute("BEGIN IMMEDIATE")
             yield conn
 
-    def enabled(self, scope):
-        with self.connect() as conn:
-            row = conn.execute("SELECT enabled FROM preferences WHERE scope=?", (scope,)).fetchone()
-        return row is None or bool(row[0])
-
-    def preference(self, scope, enabled):
-        with self.connect(write=True) as conn:
-            conn.execute("INSERT OR REPLACE INTO preferences VALUES (?, ?)", (scope, enabled))
-            self._touch(conn, scope)
+    @staticmethod
+    def _separate_legacy_feedback(conn):
+        # Preserve earlier labels for existing trials while isolating report
+        # votes from new workbench judgments.
+        conn.execute("BEGIN IMMEDIATE")
+        if not any(row[1] == "origin" for row in conn.execute("PRAGMA table_info(labelled_records)")):
+            conn.execute("ALTER TABLE labelled_records ADD COLUMN origin TEXT NOT NULL DEFAULT 'workbench'")
+            conn.execute("""WITH matching AS (
+                SELECT l.scope, l.label_id, l.relevant, f.relevant AS feedback,
+                  ROW_NUMBER() OVER (PARTITION BY l.scope, l.label_id ORDER BY f.id DESC) AS latest
+                FROM labelled_records l JOIN report_feedback f ON f.scope=l.scope
+                JOIN json_each(f.record_ids) AS alias ON alias.value=l.record_id
+            ) UPDATE labelled_records SET origin='report' WHERE (scope, label_id) IN (
+                SELECT scope, label_id FROM matching WHERE latest=1 AND relevant=feedback
+            )""")
+        conn.commit()
 
     @staticmethod
     def _touch(conn, scope):
@@ -110,14 +118,12 @@ class Store:
         with self.connect() as conn:
             row = conn.execute("SELECT revision FROM revisions WHERE scope=?", (scope,)).fetchone()
             revision = row[0] if row else 0
-            row = conn.execute("SELECT enabled FROM preferences WHERE scope=?", (scope,)).fetchone()
-            enabled = row is None or bool(row[0])
             row = conn.execute("""SELECT r.id, r.status, p.stage, p.round_number AS round, p.rounds, p.trial_count
                 FROM runs AS r LEFT JOIN run_progress AS p ON p.run_id=r.id
                 WHERE r.scope=? AND r.conversation_id=? ORDER BY r.created_at DESC LIMIT 1""",
                 (scope, conversation_id)).fetchone()
             budgets = self._budgets(conn, row["id"]) if row else []
-            return revision, enabled, dict(row) if row else None, budgets
+            return revision, dict(row) if row else None, budgets
 
     def conversation(self, scope, profile, conversation_id=None, *, new=False):
         if conversation_id:
@@ -159,13 +165,13 @@ class Store:
         data = {**data, "id": uuid4().hex, "conversation_id": conversation_id,
                 "status": "queued", "created_at": _now()}
         with self.connect(write=True) as conn:
-            enabled = conn.execute("SELECT enabled FROM preferences WHERE scope=?", (scope,)).fetchone()
-            if enabled is not None and not enabled[0]:
-                raise Conflict("AI search optimisation is disabled")
             active = conn.execute("""SELECT 1 FROM runs WHERE scope=? AND status IN
                 ('queued','running','applying','rolling_back')""", (scope,)).fetchone()
             if active:
                 raise Conflict("A search optimisation is already running")
+            if conn.execute("""SELECT 1 FROM runs WHERE scope=? AND conversation_id=?
+                  AND status='awaiting_labels'""", (scope, conversation_id)).fetchone():
+                raise Conflict("当前会话仍有待标注的试跑，请先继续评估或取消。")
             conn.execute("INSERT INTO messages(conversation_id, role, text, created_at) VALUES (?, 'user', ?, ?)",
                          (conversation_id, text, _now()))
             conn.execute("INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?)",
@@ -191,7 +197,8 @@ class Store:
             data = json.loads(row[0])
             if expect is not None and data["status"] not in expect:
                 raise Conflict("The optimisation run changed status")
-            if expected_labels is not None and self._labels(conn, scope) != expected_labels:
+            if (expected_labels is not None and
+                    self._labels(conn, scope, legacy="use_report_feedback" not in data) != expected_labels):
                 raise LabelsChanged()
             next_status = changes.get("status")
             if next_status in {"queued", "applying", "rolling_back"} and conn.execute("""
@@ -222,8 +229,7 @@ class Store:
 
     @staticmethod
     def _running(conn, scope, run_id):
-        return conn.execute("""SELECT 1 FROM runs AS r LEFT JOIN preferences AS p ON p.scope=r.scope
-            WHERE r.id=? AND r.scope=? AND r.status='running' AND COALESCE(p.enabled, 1)""",
+        return conn.execute("SELECT 1 FROM runs WHERE id=? AND scope=? AND status='running'",
             (run_id, scope)).fetchone() is not None
 
     def begin_budget(self, run_id, phase, request_limit, seconds_limit):
@@ -288,7 +294,8 @@ class Store:
     def _label(conn, scope, ids, relevant, date):
         ids = set(ids)
         markers = ",".join("?" for _ in ids)
-        groups = conn.execute(f"SELECT DISTINCT label_id, report_date FROM labelled_records WHERE scope=? "
+        groups = conn.execute(f"SELECT DISTINCT label_id, report_date FROM labelled_records "
+                              f"WHERE scope=? AND origin='workbench' "
                               f"AND record_id IN ({markers})", (scope, *ids)).fetchall()
         recorded_dates = [when for _, when in groups if when]
         for group, _ in groups:
@@ -296,7 +303,8 @@ class Store:
                 "SELECT record_id FROM labelled_records WHERE scope=? AND label_id=?", (scope, group)))
         group = uuid4().hex
         effective = min([date, *recorded_dates] if date else recorded_dates, default=None)
-        conn.executemany("INSERT OR REPLACE INTO labelled_records VALUES (?, ?, ?, ?, ?)",
+        conn.executemany("""INSERT OR REPLACE INTO labelled_records
+                         (scope, record_id, label_id, relevant, report_date) VALUES (?, ?, ?, ?, ?)""",
                          [(scope, identifier, group, relevant, effective) for identifier in ids])
 
     def label(self, scope, ids, relevant, date=None):
@@ -305,9 +313,8 @@ class Store:
             self._touch(conn, scope)
 
     def record_feedback(self, scope, ids, relevant, date, *, report_id, record_key, title, source, journal, rules):
-        """Keep each report vote and update its effective evaluation label atomically."""
+        """Save votes per report, independently from workbench judgments."""
         with self.connect(write=True) as conn:
-            self._label(conn, scope, ids, relevant, date)
             conn.execute("""INSERT INTO report_feedback(scope, report_id, record_key, relevant, record_ids,
                 report_date, title, source, journal, rules, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (scope, report_id, record_key, relevant, json.dumps(ids), date, title[:500], source[:160],
@@ -322,27 +329,27 @@ class Store:
 
     def recent_feedback(self, scope, limit=50):
         with self.connect() as conn:
-            rows = conn.execute("""SELECT f.title, f.source, f.journal, f.rules, f.relevant, f.report_date
+            rows = conn.execute("""SELECT f.report_id, f.title, f.source, f.journal, f.rules, f.relevant, f.report_date
                 FROM report_feedback AS f INNER JOIN (
                     SELECT MAX(id) AS latest FROM report_feedback WHERE scope=? GROUP BY report_id, record_key
                 ) AS last ON last.latest=f.id ORDER BY f.id DESC LIMIT ?""", (scope, limit)).fetchall()
         return [{**dict(row), "rules": json.loads(row["rules"]), "relevant": bool(row["relevant"])} for row in rows]
 
-    def labels(self, scope):
+    def labels(self, scope, *, legacy=False):
         with self.connect() as conn:
-            return self._labels(conn, scope)
+            return self._labels(conn, scope, legacy=legacy)
 
     @contextmanager
-    def hold_labels(self, scope, expected):
+    def hold_labels(self, scope, expected, *, legacy=False):
         with self.connect(write=True) as conn:
-            if self._labels(conn, scope) != expected:
+            if self._labels(conn, scope, legacy=legacy) != expected:
                 raise LabelsChanged()
             yield
 
     @staticmethod
-    def _labels(conn, scope):
+    def _labels(conn, scope, *, legacy=False):
         rows = conn.execute("SELECT record_id, label_id, relevant, report_date FROM labelled_records "
-                            "WHERE scope=? ORDER BY record_id", (scope,)).fetchall()
+                            "WHERE scope=? AND (? OR origin='workbench') ORDER BY record_id", (scope, legacy)).fetchall()
         grouped = {}
         for identifier, label_id, relevant, date in rows:
             label = grouped.setdefault(label_id, {"ids": [], "relevant": bool(relevant)})

@@ -1,5 +1,6 @@
 """Render a search task and its delivery receipts."""
 from html import escape
+from urllib.parse import urlencode
 
 from . import mailer
 from .delivery_receipts import destination_id
@@ -43,7 +44,14 @@ def render_task(task: dict, receipts: list[dict], css: str) -> str:
 
     stages = [(_PHASES[name], state(row), timestamp(row.get("updated_at")), escape(row.get("error", "")))
               for name, row in task["stages"].items() if name in _PHASES]
-    sources = [(escape(name), state(row), str(row.get("fetched", "—")), str(row.get("count", "—")))
+    def source_label(name, row):
+        label = escape(name)
+        if row.get("status") in {"failed", "timeout", "limited", "partial", "unknown"}:
+            params = urlencode({"history_run_id": run_id, "source": name})
+            label += f" · <a href='/agent?{escape(params, quote=True)}'>用 Agent 排查来源</a>"
+        return label
+
+    sources = [(source_label(name, row), state(row), str(row.get("fetched", "—")), str(row.get("count", "—")))
                for name, row in sorted(task["sources"].items())]
     try:
         email_cfg = mailer.load_cfg()

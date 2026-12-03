@@ -9,10 +9,11 @@ from pathlib import Path
 import re
 from secrets import token_urlsafe
 
+from .report_feedback import ASSET_URL
 from .security import external_url
 from .ui_translations import UI_LANGUAGES, _translation_script
 
-_REPORT_ASSETS = {"/static/report/feedback.js"}
+_REPORT_ASSETS = {ASSET_URL}
 _DATA_SCRIPTS = {"nd-research-data", "nd-topic-data"}
 _EMBEDDED = {"research_activity": "nd-research-data", "topic_map": "nd-topic-data"}
 _INLINE = re.compile(r"<script>([\s\S]*?)</script>")

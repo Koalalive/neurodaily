@@ -27,10 +27,13 @@ class Message(RequestBody):
     allow_tradeoffs: StrictBool = False
     online_requests: int = Field(default=DEFAULT_ONLINE_REQUESTS, ge=1, le=600)
     online_seconds: int = Field(default=DEFAULT_ONLINE_SECONDS, ge=1, le=900)
-
-
-class Preference(RequestBody):
-    enabled: StrictBool
+    model_max_tokens: int | None = Field(default=None, strict=True, ge=1)
+    use_report_feedback: StrictBool = False
+    expected_base_version: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    expected_plan_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    history_run_id: int | None = Field(default=None, ge=1, le=2**63-1)
+    source: str | None = Field(default=None, min_length=1, max_length=160)
+    record: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class Label(RequestBody):
@@ -82,14 +85,9 @@ def router(optimizer: Optimizer):
 
         return response(operation)
 
-    @api.post("/preferences")
-    def preferences(payload: Preference):
-        def operation():
-            scope, _ = optimizer.current()
-            optimizer.store.preference(scope, payload.enabled)
-            return {"enabled": payload.enabled}
-
-        return response(operation)
+    @api.post("/plan")
+    def plan(payload: Message):
+        return response(lambda: optimizer.plan(**payload.model_dump()))
 
     @api.post("/labels")
     def labels(payload: Label):
@@ -107,7 +105,7 @@ def router(optimizer: Optimizer):
     @api.post("/runs/{run_id}/{action}")
     def decide(run_id: str, action: str, payload: Decision | None = None):
         def operation():
-            if action not in {"accept", "reject", "resume", "cancel", "rollback"}:
+            if action not in {"accept", "reject", "resume", "reassess", "cancel", "rollback"}:
                 raise LookupError("Unknown optimisation action")
             updated = optimizer.command(run_id, action, payload.candidate_id if payload else None)
             return optimizer.state(updated["conversation_id"])
@@ -116,7 +114,7 @@ def router(optimizer: Optimizer):
 
     @api.get("/runs/{run_id}/trials/{draft_id}/records")
     def trial_records(run_id: str, draft_id: str, phase: Literal["development", "holdout"],
-                      direction: Literal["added", "lost"], offset: int = Query(0, ge=0),
+                      direction: Literal["added", "lost", "needed"], offset: int = Query(0, ge=0),
                       limit: int = Query(24, ge=1, le=50)):
         return response(lambda: optimizer.trial_records(run_id, draft_id, phase, direction, offset, limit))
 

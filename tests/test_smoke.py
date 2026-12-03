@@ -522,11 +522,30 @@ class WindowTests(unittest.TestCase):
 
     def test_default_windows(self):
         w = DEFAULT_CONFIG().windows
-        for key in ("daily_paper_hours", "news_hours"):
+        for key in ("daily_paper_hours", "daily_trials_hours", "news_hours"):
             self.assertEqual(w[key], 36)
         self.assertEqual(w["trials_hours"], 168)
         self.assertEqual(w["funding_hours"], 168)
         self.assertGreaterEqual(w["manual_paper_hours"], 36)
+
+    def test_daily_trials_default_applies_to_existing_profiles(self):
+        from datetime import datetime, timedelta
+        from neurodaily.config import DEFAULT_CONFIG
+        from neurodaily.digest import _filter_by_windows, _windows
+        from neurodaily.models import Item
+
+        config = DEFAULT_CONFIG()
+        config.windows = {"trials_hours": 120}
+        daily, _ = _windows(config, "daily")
+        manual, _ = _windows(config, "manual")
+        self.assertEqual((daily["trial"], daily["conference"], manual["trial"]), (36, 120, 120))
+        as_of = datetime(2026, 12, 3, 8)
+        records = [Item(f"Trial {hours}h", kind="trial", date=(as_of - timedelta(hours=hours)).isoformat())
+                   for hours in (36, 37)]
+        self.assertEqual(_filter_by_windows(records, daily, as_of=as_of), records[:1])
+        self.assertEqual(_filter_by_windows(records, manual, as_of=as_of), records)
+        config.windows["daily_trials_hours"] = 48
+        self.assertEqual(_windows(config, "daily")[0]["trial"], 48)
 
     def test_kind_windows_filter(self):
         from neurodaily.digest import _filter_by_windows
@@ -859,7 +878,7 @@ class RunNowTests(unittest.TestCase):
                      "trials_hours": 36, "funding_hours": 36, "news_hours": 36,
                      "other_lookback_days": 7}
         c2 = _cfg_with_hours(c, 12)
-        for k in ("daily_paper_hours", "manual_paper_hours", "trials_hours",
+        for k in ("daily_paper_hours", "manual_paper_hours", "daily_trials_hours", "trials_hours",
                   "funding_hours", "news_hours"):
             self.assertEqual(c2.windows[k], 12)
         self.assertEqual(c.windows["daily_paper_hours"], 36)

@@ -24,7 +24,7 @@ class LocalArchiveTests(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         self.directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        stack.enter_context(mock.patch.object(archive_search, "DEFAULT_DIRS", {"output": str(self.directory)}))
+        stack.enter_context(mock.patch.object(archive_search, "_db_path", return_value=self.directory / "archive.db"))
 
     def search(self, query, **kwargs):
         return archive_search.search_archive(query, **{"profile": "neuro", **kwargs})["results"]

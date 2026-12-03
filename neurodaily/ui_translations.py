@@ -237,7 +237,8 @@ AI 摘要|AI summary|ИИ-резюме
 仅显示时间范围内的结果，自动检索和手动检索的范围可不同（小时）。|Only items inside each window are shown; daily and manual runs can differ (hours).|Показываются материалы из заданного интервала. Для автоматического и ручного поиска интервалы в часах могут отличаться.
 每日检索论文范围（小时）|Daily: paper hours|Ежедневный поиск публикаций (часы)
 手动检索论文范围（小时）|Manual: paper hours|Ручной поиск публикаций (часы)
-试验范围（小时）|Trials: hours|Клинические исследования (часы)
+定时检索临床试验（小时）|Daily: clinical trial hours|Плановый поиск клинических исследований (часы)
+手动检索临床试验／学术会议（小时）|Manual trials / conferences: hours|Ручной поиск исследований / конференции (часы)
 融资范围（小时）|Funding: hours|Финансирование (часы)
 新闻与政策范围（小时）|News / policy: hours|Новости и политика (часы)
 定时设置|Schedule|Расписание
@@ -514,6 +515,9 @@ IF、JCR 和中科院分区来自导入的官方表。|IF, JCR and CAS rankings 
 实际查询|Executed query|Выполненный запрос
 结构化聚焦提示词|Structured Focus Prompt|Структурированный промпт по теме
 API 账单与地图设置|API billing and map settings|Расходы API и настройки карты
+打开 Agent 工作台|Open Agent workbench|Открыть панель агента
+NeuroDaily · Agent 工作台|NeuroDaily · Agent workbench|NeuroDaily · Панель агента
+用 Agent 排查来源|Diagnose source with Agent|Проверить источник с агентом
 AI 地理定位|AI geography|Геолокация ИИ
 新闻、政策与试验检索规则|News, policy and trial rules|Правила поиска новостей, политики и испытаний
 各类型独立匹配，可以使用同一组编号集合。留空时使用来源默认检索。|Each type can reuse the numbered sets. Leave blank to use the source defaults.|Каждый тип может использовать общие наборы. Пустое правило использует настройки источника.

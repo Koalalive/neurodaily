@@ -27,6 +27,19 @@ neurodaily web --no-open
 
 该命令适合想手动打开页面的情况。关闭浏览器页面后服务继续运行。在启动命令所在的终端按 **Ctrl+C** 停止服务，定时检索和推送随之停止。
 
+也可以通过 `neurodaily service start` 在后台运行。用 `neurodaily service status` 查看调度，用 `neurodaily service pause` 暂停后续检索和邮件，用 `neurodaily service stop` 关闭整个工作区。
+
+多实例需要各自的配置文件。启动时指定端口和配置，后续按端口管理对应的实例。
+启动前会预留目标端口。端口被占用时，命令会提示选择空闲端口；`service start` 遇到同一配置已在该端口运行时会复用该实例。
+
+```bash
+neurodaily service start --port 8032 --config /path/to/secondary.json
+neurodaily service pause --port 8032
+neurodaily service stop --port 8032
+```
+
+默认配置沿用原有数据目录。独立配置的历史和邮件队列存放在数据目录的 `output/instances/` 下。需要配置独立的邮件账号或模型凭据时，为实例使用各自的 `NEURODAILY_HOME`。
+
 ## 升级和沿用现有资料
 
 如果仍在运行旧版桌面应用，先退出，再启动 Homebrew 版本，避免两个进程定时发送同一份日报。macOS 版使用 `~/Library/Application Support/NeuroDaily/` 作为数据目录，可沿用旧版保存在这里的配置、日报和历史。备份这整个目录即可保留可迁移的数据。

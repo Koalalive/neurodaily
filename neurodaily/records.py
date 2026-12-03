@@ -82,6 +82,16 @@ def delivery_ids(item: Item) -> tuple[str, ...]:
     return tuple(f"{alias}:v{version}" if version else alias for alias in aliases)
 
 
+def record_details(item: Item) -> dict:
+    """Retain user-visible record text for workbench disclosures."""
+    return {key: value for key, value in {
+        "summary": item.summary, "doi": item.doi, "journal": item.extra.get("journal"), "tags": item.tags,
+        "authors": item.author_display, "affiliations": item.affiliation_display,
+        "corresponding": item.corresponding_display,
+        "trial_status": item.extra.get("status") if item.kind == "trial" else None,
+    }.items() if value}
+
+
 def _priority(item: Item) -> tuple[bool, bool, int, int, str]:
     return (item.extra.get("search_match") == "match", item.source not in _PREPRINTS,
             int(_version(item) or 0),

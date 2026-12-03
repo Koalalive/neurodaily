@@ -8,11 +8,11 @@ from .ui_theme import UI_CSS
 
 _COPY = {
     "zh": {"settings": "设置", "dashboard": "最新日报", "history": "运行历史", "run": "开始检索",
-           "report": "日报", "task": "任务", "billing": "API 账单", "archive": "历史条目检索", "close": "关闭", "tabs": "工作区标签页"},
+           "report": "日报", "task": "任务", "billing": "API 账单", "archive": "历史条目检索", "agent": "Agent 工作台", "close": "关闭", "tabs": "工作区标签页"},
     "en": {"settings": "Settings", "dashboard": "Latest report", "history": "Run history", "run": "Run search",
-           "report": "Report", "task": "Task", "billing": "API billing", "archive": "Research archive", "close": "Close", "tabs": "Workspace tabs"},
+           "report": "Report", "task": "Task", "billing": "API billing", "archive": "Research archive", "agent": "Agent workbench", "close": "Close", "tabs": "Workspace tabs"},
     "ru": {"settings": "Настройки", "dashboard": "Последний отчёт", "history": "История запусков", "run": "Поиск",
-           "report": "Отчёт", "task": "Задача", "billing": "Расходы API", "archive": "Поиск по архиву", "close": "Закрыть", "tabs": "Вкладки"},
+           "report": "Отчёт", "task": "Задача", "billing": "Расходы API", "archive": "Поиск по архиву", "agent": "Панель агента", "close": "Закрыть", "tabs": "Вкладки"},
 }
 
 
@@ -51,17 +51,18 @@ html,body{height:100%;overflow:hidden}
   const pendingReports = new Map();
   const tablist = document.getElementById('tabs');
   const panes = document.getElementById('panes');
-  const pinned = ['/', '/history', '/run', '/settings'];
+  const pinned = ['/', '/history', '/run', '/settings', '/agent'];
   const word = key => translations[language][key];
   const localUrl = path => new URL(path, location.origin);
   const route = url => url.origin === location.origin &&
-    /^(\/|\/settings|\/billing|\/archive|\/run|\/history(?:\/compare|\/\d+(?:\/report)?)?|\/report\/latest|\/reports\/[^/]+)$/.test(url.pathname);
+    /^(\/|\/settings|\/billing|\/archive|\/agent|\/run|\/history(?:\/compare|\/\d+(?:\/report)?)?|\/report\/latest|\/reports\/[^/]+)$/.test(url.pathname);
 
   function title(path) {
     const pathname = localUrl(path).pathname;
     if (pathname === '/settings') return word('settings');
     if (pathname === '/billing') return word('billing');
     if (pathname === '/archive') return word('archive');
+    if (pathname === '/agent') return word('agent');
     if (pathname === '/run') return word('run');
     if (pathname === '/history' || pathname === '/history/compare') return word('history');
     const run = pathname.match(/^\/history\/(\d+)(\/report)?$/);
@@ -103,14 +104,39 @@ html,body{height:100%;overflow:hidden}
 
   function refresh(tab) {
     const url = localUrl(tab.path);
+    for (const [key, value] of Object.entries(tab.agentContext || {})) url.searchParams.set(key, value);
     url.searchParams.set('ui', '1');
     tab.iframe.src = url.href;
   }
 
+  function agentContext(url) {
+    const raw = url.searchParams.get('history_run_id') || '';
+    const id = Number(raw);
+    if (!/^[1-9][0-9]*$/.test(raw) || !Number.isSafeInteger(id)) return null;
+    const source = url.searchParams.get('source');
+    const record = url.searchParams.get('record');
+    return {
+      history_run_id: id,
+      ...(source && source.length <= 160 ? {source} : {}),
+      ...(/^[a-f0-9]{64}$/.test(record || '') ? {record} : {})
+    };
+  }
+
+  function notifyAgent(tab) {
+    if (tab.agentContext) {
+      tab.iframe.contentWindow?.postMessage({type: 'nd-agent-context', context: tab.agentContext}, location.origin);
+    }
+  }
+
   function openTab(path, select = true) {
+    const url = localUrl(path);
+    const context = url.pathname === '/agent' ? agentContext(url) : null;
+    if (url.pathname === '/agent') path = '/agent';
     const existing = tabs.find(tab => tab.path === path);
     if (existing) {
+      if (context) existing.agentContext = context;
       if (select) activate(existing);
+      if (context) notifyAgent(existing);
       return existing;
     }
     const id = ++serial;
@@ -130,7 +156,7 @@ html,body{height:100%;overflow:hidden}
     iframe.id = `pane-${id}`;
     iframe.setAttribute('aria-labelledby', button.id);
     const fixed = pinned.includes(path);
-    const tab = {path, group, iframe, button, close:fixed ? null : close,
+    const tab = {path, group, iframe, button, agentContext:context, close:fixed ? null : close,
       date:path === '/' ? __LATEST_DATE__ : '', order:id};
     button.setAttribute('aria-selected', 'false');
     button.tabIndex = -1;
@@ -147,6 +173,7 @@ html,body{height:100%;overflow:hidden}
     });
     iframe.addEventListener('load', () => {
       connect(iframe);
+      notifyAgent(tab);
       const date = iframe.contentDocument?.querySelector('meta[name="nd-report-date"]')?.content;
       if (/^\d{4}-\d{2}-\d{2}$/.test(date || '')) tab.date = date;
       labels();
@@ -279,6 +306,15 @@ html,body{height:100%;overflow:hidden}
       updateReport({id:data.taskId, report_ready:true, status:data.status, report_revision:data.revision});
     }
     if (data?.type === 'nd-navigate' && data.path === '/run') openTab('/run');
+    if (data?.type === 'nd-agent-config-changed' &&
+        tabs.some(tab => tab.path === '/agent' && tab.iframe.contentWindow === event.source)) {
+      const settings = tabs.find(tab => tab.path === '/settings')?.iframe.contentWindow;
+      settings?.ndRefreshSearchSettings?.().catch(() => {});
+    }
+    if (data?.type === 'nd-agent-clear-context' &&
+        tabs.some(tab => tab.path === '/agent' && tab.iframe.contentWindow === event.source)) {
+      tabs.find(tab => tab.path === '/agent').agentContext = null;
+    }
   });
   pinned.forEach(path => openTab(path, false));
   openTab('/settings');

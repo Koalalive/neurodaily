@@ -8,17 +8,18 @@ from __future__ import annotations
 import html as _html
 import json
 import os
+import re
 import smtplib
 import socket
 import ssl
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime
-from email import encoders
 from email.header import Header
-from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr, formatdate
+from html.parser import HTMLParser
 
 from .security import external_url
 
@@ -52,6 +53,45 @@ _LABELS = {
            "attach": "Полный интерактивный отчёт приложен в HTML.",
            "subject": "NeuroDaily — {date} {weekday}"},
 }
+_ATTACHMENT_NOTICES = {
+    "zh": {
+        "attached": "完整日报见 HTML 附件。",
+        "disabled": "已关闭 HTML 日报附件。",
+        "too_large": "HTML 日报超过附件大小限制，本邮件仅含摘要。",
+        "unavailable": "无法准备 HTML 日报附件，本邮件仅含摘要。",
+    },
+    "en": {
+        "attached": "The full digest is attached as HTML.",
+        "disabled": "HTML digest attachments are disabled.",
+        "too_large": "The HTML digest exceeds the attachment size limit. This email contains the summary.",
+        "unavailable": "The HTML digest attachment could not be prepared. This email contains the summary.",
+    },
+    "ru": {
+        "attached": "Полный дайджест приложен в формате HTML.",
+        "disabled": "HTML-вложения дайджеста отключены.",
+        "too_large": "HTML-дайджест превышает допустимый размер вложения. В письме только краткое содержание.",
+        "unavailable": "Не удалось подготовить HTML-вложение. В письме только краткое содержание.",
+    },
+}
+_ATTACHMENT_PLACEHOLDER = "<!--nd-report-attachment:{}-->"
+_ATTACHMENT_NOTICE_HTML = '<div style="margin-top:14px;color:#888;font-size:12px">{}</div>'
+
+
+@dataclass(frozen=True)
+class ReportAttachment:
+    source: str
+    filename: str
+
+
+def report_attachment(result, report_path: str) -> ReportAttachment:
+    try:
+        stamp = datetime.fromisoformat(result.generated_at).strftime("%Y-%m-%d_%H%M%S")
+    except (AttributeError, TypeError, ValueError):
+        stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    profile = str(getattr(result, "config_profile", "") or
+                  getattr(getattr(result, "config", None), "profile", "") or "default")
+    profile = re.sub(r"[^\w.\-]+", "-", profile).strip("-_") or "default"
+    return ReportAttachment(report_path, f"{stamp}_NeuroDaily_{profile}.html")
 
 
 def recipients(cfg: dict) -> list[dict]:
@@ -302,9 +342,7 @@ def render_email(result, cfg: dict | None = None, language: str | None = None) -
         parts.append('<div style="margin-top:16px;color:#b45309;font-size:12px">'
                      + "<br>".join(_esc(e) for e in result.errors[:5]) + "</div>")
 
-    if cfg.get("attach_report", True):
-        parts.append('<div style="margin-top:14px;color:#888;font-size:12px">'
-                     + labels["attach"] + "</div>")
+    parts.append(_ATTACHMENT_PLACEHOLDER.format(language if language in _LABELS else "zh"))
     parts.append(
         '<div style="margin-top:18px;padding-top:12px;border-top:1px solid #eeeeee;color:#999;font-size:11px">'
         + labels["footer"] + "</div></div></div>"
@@ -336,12 +374,29 @@ def render_email(result, cfg: dict | None = None, language: str | None = None) -
     return subject_for(result, cfg, language), html, text
 
 
+_TOC_LINKS = (
+    ("top", "↑ 顶部"), ("ai-summary", "AI 摘要"), ("on-this-day", "历史上的今天"),
+    ("papers", "最新论文"), ("industry", "产业与融资"), ("trials", "临床试验"),
+    ("conferences", "学术会议"), ("policy", "政策与新闻"), ("journals", "期刊"),
+    ("source-health", "来源状态"),
+)
+_LEGACY_TOC_STYLE = "<style>body{padding-bottom:86px!important}</style>"
+_TOC_STYLE = '<style id="nd-email-toc-style">body{padding-bottom:86px!important}</style>'
+
+
+class _ReportAnchors(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.ids = set()
+
+    def handle_starttag(self, tag, attrs):
+        if anchor := dict(attrs).get("id"):
+            self.ids.add(anchor)
 
 
 def email_safe_html(html: str) -> str:
-    """Strip interactive-only chrome (toolbar buttons, TOC, scripts) for email."""
-    import re
-    html = re.sub(r"<script\b[\s\S]*?</script>", "", html, flags=re.I)
+    """Prepare a saved report for email by stripping interactive controls."""
+    html = re.sub(r"<script\b[^>]*>[\s\S]*?(?:</script\s*>|\Z)", "", html, flags=re.I)
     # These visualizations depend on JavaScript/canvas and do not render in
     # email clients. Remove the complete sections before sending.
     for _section in ("research-activity", "topic-map", "prompt"):
@@ -361,41 +416,84 @@ def email_safe_html(html: str) -> str:
     html = re.sub(r'<a\b[^>]*\bhref=["\'][^"\']*/settings(?:[?#][^"\']*)?["\'][^>]*>[\s\S]*?</a>', "", html, flags=re.I)
     html = re.sub(r'<div class="sec-actions">[\s\S]*?</div>', "", html, flags=re.I)
     html = re.sub(r'<button\b[\s\S]*?</button>', "", html, flags=re.I)
-    # Keep exactly one email TOC. Calling this function twice (body + attachment)
-    # must not produce two differently styled directories.
     html = re.sub(r'<div\b[^>]*\bid=["\']nd-email-toc["\'][^>]*>[\s\S]*?</div>',
                   "", html, flags=re.I)
+    html = html.replace(_TOC_STYLE, "").replace(_LEGACY_TOC_STYLE, "")
+    anchors = _ReportAnchors()
+    anchors.feed(html)
+    anchors.close()
+    links = "".join(
+        f'<a href="#{anchor}" style="color:#979791;text-decoration:none;padding:5px 10px">{label}</a>'
+        for anchor, label in _TOC_LINKS if anchor in anchors.ids
+    )
+    if not links:
+        return html
     toc = (
         '<div id="nd-email-toc" style="position:fixed;left:12px;right:12px;bottom:12px;'
         'z-index:9999;display:flex;flex-wrap:wrap;gap:2px 0;box-sizing:border-box;'
         'padding:8px;background:#0e1013;border:1px solid #2b2b28;'
         'font:13px/1.6 Georgia,\'Times New Roman\',serif;color:#979791">'
         '<b style="display:block;width:100%;margin:0 10px 4px;font-weight:600;color:#c8a96b;letter-spacing:.08em">目录</b>'
-        '<a href="#top" style="color:#979791;text-decoration:none;padding:5px 10px">↑ 顶部</a>'
-        '<a href="#ai-summary" style="color:#979791;text-decoration:none;padding:5px 10px">AI 摘要</a>'
-        '<a href="#on-this-day" style="color:#979791;text-decoration:none;padding:5px 10px">历史上的今天</a>'
-        '<a href="#papers" style="color:#979791;text-decoration:none;padding:5px 10px">最新论文</a>'
-        '<a href="#industry" style="color:#979791;text-decoration:none;padding:5px 10px">产业与融资</a>'
-        '<a href="#trials" style="color:#979791;text-decoration:none;padding:5px 10px">临床试验</a>'
-        '<a href="#conferences" style="color:#979791;text-decoration:none;padding:5px 10px">学术会议</a>'
-        '<a href="#policy" style="color:#979791;text-decoration:none;padding:5px 10px">政策与新闻</a>'
-        '<a href="#journals" style="color:#979791;text-decoration:none;padding:5px 10px">期刊</a>'
-        '<a href="#source-health" style="color:#979791;text-decoration:none;padding:5px 10px">来源状态</a>'
-        '</div>'
+        f'{links}</div>'
     )
-    # Put the floating TOC at the end of the document. If an email client
-    # ignores position:fixed, it still falls back to the bottom of the content.
-    if '</body>' in html:
-        html = html.replace('</body>', toc + '\n</body>', 1)
-    elif '<main class="wrap">' in html:
-        html = html.replace('<main class="wrap">', toc + '\n<main class="wrap">', 1)
-    if '</head>' in html:
-        html = html.replace('</head>', '<style>body{padding-bottom:86px!important}</style></head>', 1)
+    html = re.sub(r"</head\s*>", lambda match: _TOC_STYLE + match[0], html, count=1, flags=re.I)
+    # The TOC stays after the report content when fixed positioning is unavailable.
+    html, placed = re.subn(r"</body\s*>|</html\s*>", lambda match: toc + match[0], html,
+                           count=1, flags=re.I)
+    if not placed:
+        html += toc
     return html
 
 
+def _report_parts(cfg: dict, attachments: list[str | ReportAttachment] | None) -> tuple[list[MIMEText], str]:
+    if not cfg.get("attach_report", True):
+        return [], "disabled"
+    try:
+        limit = max(0, int(float(cfg.get("attach_max_mb", 8)) * 1024 * 1024))
+    except (TypeError, ValueError, OverflowError):
+        limit = DEFAULT_CFG["attach_max_mb"] * 1024 * 1024
+    parts = []
+    omitted = "unavailable"
+    for source in attachments or []:
+        if isinstance(source, ReportAttachment):
+            path, filename = source.source, source.filename
+        else:
+            path, filename = source, os.path.basename(source)
+        if not filename.lower().endswith((".html", ".htm")):
+            continue
+        try:
+            with open(path, encoding="utf-8-sig", newline="") as file:
+                safe = email_safe_html(file.read())
+            if not safe.strip():
+                continue
+            if len(safe.encode("utf-8")) > limit:
+                omitted = "too_large"
+                continue
+            part = MIMEText(safe, "html", "utf-8")
+            part.add_header("Content-Disposition", "attachment", filename=filename)
+        except Exception:
+            # A failed read, conversion, or encoding cannot attach the original file.
+            continue
+        parts.append(part)
+    return parts, "attached" if parts else omitted
+
+
+def _report_notice(html: str, text: str, status: str) -> tuple[str, str]:
+    for language, labels in _LABELS.items():
+        placeholder = _ATTACHMENT_PLACEHOLDER.format(language)
+        if placeholder not in html:
+            # Cached emails from older versions already contain a notice.
+            placeholder = _ATTACHMENT_NOTICE_HTML.format(labels["attach"])
+        if placeholder in html:
+            notice = _ATTACHMENT_NOTICES[language][status]
+            return html.replace(placeholder, _ATTACHMENT_NOTICE_HTML.format(notice), 1), text + "\n\n" + notice
+    return html, text
+
+
 def _build_message(cfg: dict, subject: str, html: str, text: str,
-                   attachments: list[str] | None = None) -> MIMEMultipart:
+                   attachments: list[str | ReportAttachment] | None = None) -> MIMEMultipart:
+    parts, status = _report_parts(cfg, attachments)
+    html, text = _report_notice(html, text, status)
     msg = MIMEMultipart("mixed")
     msg["Subject"] = Header(subject, "utf-8")
     msg["From"] = formataddr((str(Header(cfg.get("from_name", "NeuroDaily"), "utf-8")), cfg["from"]))
@@ -406,31 +504,8 @@ def _build_message(cfg: dict, subject: str, html: str, text: str,
     alt.attach(MIMEText(text, "plain", "utf-8"))
     alt.attach(MIMEText(html, "html", "utf-8"))
     msg.attach(alt)
-
-    max_mb = float(cfg.get("attach_max_mb", 8))
-    for path in attachments or []:
-        try:
-            if os.path.getsize(path) > max_mb * 1024 * 1024:
-                continue
-            with open(path, "rb") as f:
-                raw = f.read()
-            if path.lower().endswith((".html", ".htm")):
-                try:
-                    safe = email_safe_html(raw.decode("utf-8", "ignore"))
-                    raw = safe.encode("utf-8")
-                    with open(os.path.join(os.path.dirname(path), "last_email_attachment.html"),
-                              "w", encoding="utf-8") as _f:
-                        _f.write(safe)
-                except Exception:
-                    pass
-            part = MIMEBase("text", "html")
-            part.set_payload(raw)
-            encoders.encode_base64(part)
-            part.add_header("Content-Disposition", "attachment",
-                            filename=os.path.basename(path))
-            msg.attach(part)
-        except Exception:
-            continue
+    for part in parts:
+        msg.attach(part)
     return msg
 
 
@@ -495,7 +570,17 @@ def test_connection(draft: dict) -> dict:
 
 
 def send(subject: str, html: str, text: str, cfg: dict | None = None,
-         attachments: list[str] | None = None) -> None:
+         attachments: list[str | ReportAttachment] | None = None) -> None:
+    send_with_retry(subject, html, text, cfg, attachments, attempts=1)
+
+
+def send_with_retry(subject: str, html: str, text: str, cfg: dict | None = None,
+                    attachments: list[str | ReportAttachment] | None = None,
+                    attempts: int = 3) -> None:
+    import time
+
+    if attempts < 1:
+        raise ValueError("SMTP attempts must be positive")
     cfg = cfg or load_cfg()
     if not cfg.get("to"):
         raise RuntimeError("没有收件人：请用 `neurodaily mail --tui` 添加，或设置 config/email.json 的 to。")
@@ -505,30 +590,21 @@ def send(subject: str, html: str, text: str, cfg: dict | None = None,
             f"缺少 SMTP 密码：请写入 {cfg.get('password_file')}（chmod 600），"
             f"或设置环境变量 {cfg.get('password_env')}。"
         )
-    msg = _build_message(cfg, subject, html, text, attachments)
-    with _smtp_connection(cfg, int(cfg.get("smtp_timeout", 120))) as server:
-        server.login(cfg["username"], pw)
-        server.sendmail(cfg["from"], cfg["to"], msg.as_string())
-
-
-def send_with_retry(subject: str, html: str, text: str, cfg: dict | None = None,
-                    attachments: list[str] | None = None, attempts: int = 3) -> None:
-    import time
-    cfg = cfg or load_cfg()
-    last = None
+    message = _build_message(cfg, subject, html, text, attachments).as_string()
     for i in range(attempts):
         try:
-            send(subject, html, text, cfg, attachments)
+            with _smtp_connection(cfg, int(cfg.get("smtp_timeout", 120))) as server:
+                server.login(cfg["username"], pw)
+                server.sendmail(cfg["from"], cfg["to"], message)
             return
-        except Exception as exc:
-            last = exc
-            if i < attempts - 1:
-                time.sleep(3 * (i + 1))
-    raise last
+        except Exception:
+            if i == attempts - 1:
+                raise
+            time.sleep(3 * (i + 1))
 
 
 def send_digest(result, cfg: dict | None = None,
-                attachments: list[str] | None = None) -> bool:
+                attachments: list[str | ReportAttachment] | None = None) -> bool:
     cfg = cfg or load_cfg()
     if not cfg.get("enabled", True) or not _password(cfg):
         return False
@@ -546,20 +622,41 @@ def send_test(cfg: dict | None = None) -> None:
     send_with_retry(subject, html, "NeuroDaily 邮件配置成功", cfg)
 
 
-def save_last(subject: str, html: str, text: str, attachment: str | None = None) -> None:
+def _last_path() -> str:
+    from .workspace_state import isolated_workspace_active, runtime_output_dir
+
+    if isolated_workspace_active():
+        return str(runtime_output_dir() / "last_email.json")
+    return LAST_PATH
+
+
+def save_last(subject: str, html: str, text: str,
+              attachment: str | ReportAttachment | None = None) -> None:
     """Remember the last rendered email so `mail --send-latest` can resend it."""
+    data = {"subject": subject, "html": html, "text": text}
+    if isinstance(attachment, ReportAttachment):
+        data.update(attachment=attachment.source, attachment_name=attachment.filename)
+    else:
+        data["attachment"] = attachment or ""
     try:
-        os.makedirs(os.path.dirname(LAST_PATH), exist_ok=True)
-        with open(LAST_PATH, "w", encoding="utf-8") as f:
-            json.dump({"subject": subject, "html": html, "text": text,
-                       "attachment": attachment or ""}, f, ensure_ascii=False)
+        path = _last_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
     except Exception:
         pass
 
 
 def load_last() -> dict | None:
     try:
-        with open(LAST_PATH, encoding="utf-8") as f:
+        with open(_last_path(), encoding="utf-8") as f:
             return json.load(f)
     except Exception:
         return None
+
+
+def saved_attachment(last: dict) -> ReportAttachment | None:
+    source = last.get("attachment")
+    if source:
+        return ReportAttachment(source, last.get("attachment_name") or os.path.basename(source))
+    return None

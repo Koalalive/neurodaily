@@ -34,15 +34,14 @@ class WebCLITests(unittest.TestCase):
         events = []
         captured = {}
 
-        def bind(config):
-            self.assertEqual(config.host, "127.0.0.1")
-            self.assertEqual(config.port, 8031)
-            self.assertFalse(config.proxy_headers)
+        def bind(host, port):
+            self.assertEqual((host, port), ("127.0.0.1", 8031))
             events.append("bound")
-            return nullcontext(sentinel.listener)
+            return nullcontext([sentinel.listener])
 
         async def startup(server, sockets=None):
             self.assertEqual(sockets, [sentinel.listener])
+            self.assertFalse(server.config.proxy_headers)
             self.assertTrue(config_path.is_file())
             captured["app"] = server.config.app
             events.append("startup")
@@ -60,7 +59,7 @@ class WebCLITests(unittest.TestCase):
 
         with (
             patch.object(Config, "default_path", return_value=str(config_path)),
-            patch("uvicorn.Config.bind_socket", new=bind),
+            patch("neurodaily.workspace_service.reserve_listeners", new=bind),
             patch("uvicorn.Server.startup", new=startup),
             patch("uvicorn.Server.run", new=run),
             patch("threading.Thread", side_effect=immediate),

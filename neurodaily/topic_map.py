@@ -15,7 +15,7 @@ import re
 from tempfile import NamedTemporaryFile
 from pathlib import Path
 
-from .config import DEFAULT_DIRS
+from .workspace_state import runtime_output_dir
 from .digest import DigestResult
 from .records import record_ids
 
@@ -246,7 +246,7 @@ def _labels(topics: list[dict], chat, concurrency: int = 4) -> None:
 
 def _cache_path(payload: dict) -> Path:
     digest = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-    return Path(DEFAULT_DIRS["output"], "topics_cache", digest + ".json")
+    return runtime_output_dir() / "topics_cache" / (digest + ".json")
 
 
 def build_topics(result: DigestResult, *, chat=None, labeler: tuple[str, str] | None = None,

@@ -15,7 +15,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from .config import Config
 from .models import Item
-from .records import merge_records, normalize_doi, record_ids
+from .records import merge_records, normalize_doi, record_details, record_ids
 from .search import compile_scoped_search, compile_search
 from .security import allow_private_sources, validate_http_url
 from .sources import BUILTIN, fda, pubmed, registry_for, trials
@@ -42,6 +42,7 @@ _CITATIONS = {
 }
 _FAILED = {"failed", "limited", "timeout", "partial", "blocked"}
 _METRICS = ("recall", "information_gain", "false_positives", "cost")
+LABEL_REASONS = frozenset({"no_positive_relevance_judgment_in_window", "native_trial_changes_need_relevance_judgments"})
 _MAX_SOURCE_SAMPLES = 24
 CAPTURE_VERSION = 2
 _EXTRA_FIELDS = {
@@ -183,6 +184,7 @@ def _example(item: Item, status: str | None = None) -> dict:
         "status": status or item.extra.get("search_match", "match"),
         "matched_rules": item.extra.get("matched_rules", []),
         "missing_fields": item.extra.get("missing_fields", []),
+        "details": record_details(item),
     }
 
 
@@ -385,10 +387,9 @@ def _source_plan(baseline: Config, max_sources: int, extra_sources: Iterable[str
     return selected, sorted(set(enabled) - set(selected))
 
 
-def capture_evidence(baseline: Config, *, days: int = 30, history: Iterable[dict] = (),
-                     max_sources: int = 6, today: date | None = None,
-                     extra_sources: Iterable[str] = (), check_cancel=None) -> dict:
-    """Gather dated controls and current results once for a versioned trial."""
+def evidence_plan(baseline: Config, *, days: int = 30, max_sources: int = 6,
+                  today: date | None = None, extra_sources: Iterable[str] = ()) -> dict:
+    """Describe the same bounded source and calendar selection used by capture."""
     if type(days) is not int or not 8 <= days <= 90:
         raise ValueError("Evidence lookback must be 8–90 days")
     if type(max_sources) is not int or not 1 <= max_sources <= len(_SOURCE_ORDER):
@@ -400,6 +401,19 @@ def capture_evidence(baseline: Config, *, days: int = 30, history: Iterable[dict
     window = {"start": start, "end": end, "development_end": (held_start - timedelta(days=1)).isoformat(),
               "holdout_start": held_start.isoformat()}
     source_names, skipped = _source_plan(baseline, max_sources, extra_sources)
+    return {"evidence_window": window, "sources": [{"name": name, "enabled": _enabled(baseline, name)}
+                                                    for name in source_names], "uncaptured_sources": skipped}
+
+
+def capture_evidence(baseline: Config, *, days: int = 30, history: Iterable[dict] = (),
+                     max_sources: int = 6, today: date | None = None,
+                     extra_sources: Iterable[str] = (), check_cancel=None) -> dict:
+    """Gather dated controls and current results once for a versioned trial."""
+    plan = evidence_plan(baseline, days=days, max_sources=max_sources, today=today, extra_sources=extra_sources)
+    window = plan["evidence_window"]
+    start, end = window["start"], window["end"]
+    source_names = [source["name"] for source in plan["sources"]]
+    skipped = plan["uncaptured_sources"]
     plans = _plans(baseline)
     check = check_cancel or (lambda: None)
     history = tuple(history)
@@ -456,6 +470,8 @@ def capture_evidence(baseline: Config, *, days: int = 30, history: Iterable[dict
                            "planned_sources": len(source_names), "logical_requests": requests,
                            "known_id_requests": known_requests},
                 "history_ids": _recent_ids(history),
+                "development_history_ids": _recent_ids(run for run in history
+                                                       if "" < str(run.get("started_at") or "")[:10] <= window["development_end"]),
                 "captures": {name: rows for name, _, rows in groups}}
     snapshot["snapshot_id"] = _hash(snapshot)
     return snapshot
@@ -463,7 +479,8 @@ def capture_evidence(baseline: Config, *, days: int = 30, history: Iterable[dict
 
 def public_evidence(snapshot: dict) -> dict:
     """Provide citations and match diagnostics without storing full captures in prompts."""
-    return {key: deepcopy(value) for key, value in snapshot.items() if key not in {"captures", "history_ids"}}
+    return {key: deepcopy(value) for key, value in snapshot.items()
+            if key not in {"captures", "history_ids", "development_history_ids"}}
 
 
 def _corroborating_records(captures: dict) -> list[dict]:
@@ -590,8 +607,8 @@ def _relevance(items: dict, labels: list[dict]) -> dict:
     aliases = {identity: index for index, label in enumerate(labels) for identity in label["ids"]}
     matched = {}
     measured = set()
-    for key, item in items.items():
-        votes = {aliases[identity] for identity in item.extra["record_ids"] if identity in aliases}
+    for key, record in items.items():
+        votes = {aliases[identity] for identity in record["ids"] if identity in aliases}
         if len(votes) > 1:
             raise ValueError("One judgment is allowed per deduplicated record")
         if votes:
@@ -611,17 +628,71 @@ def _new_information(item: Item, history_ids: set[str], start: str, end: str) ->
         and start <= event.get("date", "") <= end for event in item.extra.get("trial_events", []))
 
 
-def _metrics(items: dict, judged: dict, labels: list[dict], requests: int,
-             history_ids: set[str], start: str, end: str) -> dict:
+def _metrics(items: dict, judged: dict, labels: list[dict], requests: int) -> dict:
     positives = sum(label["relevant"] for label in labels)
     relevant = sum(judged.values())
     # Live relevance is user-judged. Known-ID corroboration or raw candidate
     # count may prove availability but never creates a relevance judgment.
-    return {"recall": relevant / positives if positives else None,
-            "information_gain": sum(_new_information(items[key], history_ids, start, end)
-                                    for key, vote in judged.items() if vote) if positives else None,
+    return {"recall": relevant / positives if positives else None, "relevant_records": relevant if positives else None,
+            "known_relevant": positives,
+            "information_gain": sum(items[key]["novel"] for key, vote in judged.items() if vote) if positives else None,
             "false_positives": sum(not value for value in judged.values()) if labels else None,
             "cost": requests}
+
+
+def reassess_candidate(snapshot: dict, trial: dict, *, labels: Iterable[dict]) -> dict:
+    """Re-score immutable results without issuing a source or model request."""
+    observation = trial["_observation"]
+    if snapshot.get("version") != CAPTURE_VERSION or trial["snapshot_id"] != snapshot["snapshot_id"]:
+        raise ValueError("The frozen comparison no longer matches this run's evidence")
+    start, end = _phase(snapshot, trial["phase"])
+    if trial["window"] != {"start": start, "end": end}:
+        raise ValueError("The comparison uses a different evidence window")
+    baseline, candidate = observation["baseline"], observation["candidate"]
+    # Legacy clients may omit an explicit date when labelling a native-only hit.
+    # The observation supplies the date only when the frozen baseline has none.
+    dates = {}
+    for record in (*baseline.values(), *candidate.values()):
+        for identity in record["ids"]:
+            if stamp := record.get("available_on"):
+                dates[identity] = min(stamp, dates.get(identity, stamp))
+    timed = _label_rows(labels)
+    for label in timed:
+        if not label.get("date"):
+            occurrence = min((dates[identity] for identity in label["ids"] if identity in dates), default=None)
+            if occurrence:
+                label["date"] = occurrence
+    judgments, unplaced = _timed_labels(timed, snapshot["captures"], start, end)
+    old_votes, new_votes = _relevance(baseline, judgments), _relevance(candidate, judgments)
+    costs = observation["costs"]
+    before_metrics = _metrics(baseline, old_votes, judgments, costs[0])
+    after_metrics = _metrics(candidate, new_votes, judgments, costs[1])
+    needed = {}
+
+    def add_needed(records, keys, requirement):
+        for key in sorted(keys):
+            needed.setdefault(key, {**records[key]["example"], "label_requirement": requirement})
+
+    added = candidate.keys() - baseline.keys()
+    lost = baseline.keys() - candidate.keys()
+    add_needed(candidate, added - new_votes.keys(), "changed_record")
+    add_needed(baseline, lost - old_votes.keys(), "changed_record")
+    unjudged_changes = len(needed)
+    reasons = list(dict.fromkeys(reason for reason in trial.get("reasons", []) if reason not in LABEL_REASONS))
+    if not any(label["relevant"] for label in judgments):
+        reasons.append("no_positive_relevance_judgment_in_window")
+        add_needed(baseline, baseline.keys() - old_votes.keys(), "positive_sample")
+        add_needed(candidate, candidate.keys() - new_votes.keys(), "positive_sample")
+    if unjudged_changes:
+        reasons.append("native_trial_changes_need_relevance_judgments")
+    details = {**trial.get("details", {}), "unjudged_changes": unjudged_changes,
+               "relevant_added_count": sum(new_votes.get(key) is True for key in added),
+               "relevant_lost_count": sum(old_votes.get(key) is True for key in lost),
+               "judgments": len(judgments), "undated_judgments": unplaced}
+    return {**trial, "metrics": after_metrics, "baseline_metrics": before_metrics,
+            "delta": {key: after_metrics[key] - before_metrics[key] if after_metrics[key] is not None else None
+                      for key in _METRICS}, "needed": list(needed.values()), "details": details,
+            "eligible": not reasons, "reasons": reasons}
 
 
 def _changed_sources(before: Config, after: Config) -> set[str]:
@@ -786,35 +857,36 @@ def evaluate_candidate(snapshot: dict, baseline: Config, candidate: Config, *, l
         after, after_counts = before, before_counts
     else:
         after, after_counts = _replay(candidate, candidate_rows, start, end, identities=identities)
-    judgments, unplaced = _timed_labels(_label_rows(labels), baseline_rows, start, end)
-    old_votes, new_votes = _relevance(before, judgments), _relevance(after, judgments)
-    history_ids = set(snapshot.get("history_ids", []))
-    before_metrics = _metrics(before, old_votes, judgments, sum(baseline_cost.values()), history_ids, start, end)
-    after_metrics = _metrics(after, new_votes, judgments, sum(candidate_cost.values()), history_ids, start, end)
+    history_ids = set(snapshot.get("development_history_ids", snapshot.get("history_ids", [])) if phase == "development"
+                      else snapshot.get("history_ids", []))
     new, lost = sorted(after.keys() - before.keys()), sorted(before.keys() - after.keys())
-    unjudged_change = sum(key not in new_votes for key in new) + sum(key not in old_votes for key in lost)
-    if not any(label["relevant"] for label in judgments):
-        reasons.append("no_positive_relevance_judgment_in_window")
-    if unjudged_change:
-        reasons.append("native_trial_changes_need_relevance_judgments")
     if any(probe["status"] != "descriptor_confirmed" for probe in vocabulary_checks):
         reasons.append("proposed_mesh_descriptor_unverified")
+
+    def observations(items):
+        return {key: {"ids": item.extra["record_ids"], "available_on": _availability(item),
+                      "novel": _new_information(item, history_ids, start, end), "example": _example(item)}
+                for key, item in items.items()}
+
+    result = reassess_candidate(snapshot, {
+        "phase": phase, "snapshot_id": snapshot["snapshot_id"], "window": {"start": start, "end": end},
+        "reasons": reasons,
+        "_observation": {"baseline": observations(before), "candidate": observations(after),
+                         "costs": [sum(baseline_cost.values()), sum(candidate_cost.values())]},
+        "added": [_example(after[key]) for key in new], "lost": [_example(before[key]) for key in lost],
+        "attribution": _attribution(list(after.values())),
+        "details": {"baseline": before_counts, "candidate": after_counts, "added_count": len(new),
+                    "lost_count": len(lost), "uncaptured_changed_sources": sorted(sources - diagnostics.keys()),
+                    "native_probes": probes, "vocabulary_probes": vocabulary_checks,
+                    "sources": _source_comparisons(snapshot, baseline, candidate, baseline_rows, candidate_rows,
+                                                   diagnostics, probes, sources, start, end, identities),
+                    "cost_basis": "native request counts against the frozen baseline"},
+    }, labels=labels)
+    if reasons:
+        result.pop("_observation")
+        result["needed"] = []
     check()
-    return {"phase": phase, "snapshot_id": snapshot["snapshot_id"], "window": {"start": start, "end": end},
-            "metrics": after_metrics, "baseline_metrics": before_metrics,
-            "delta": {key: after_metrics[key] - before_metrics[key] if after_metrics[key] is not None else None
-                      for key in _METRICS},
-            "eligible": not reasons, "reasons": list(dict.fromkeys(reasons)),
-            "added": [_example(after[key]) for key in new], "lost": [_example(before[key]) for key in lost],
-            "attribution": _attribution(list(after.values())),
-            "details": {"baseline": before_counts, "candidate": after_counts, "unjudged_changes": unjudged_change,
-                        "judgments": len(judgments), "undated_judgments": unplaced,
-                        "added_count": len(new), "lost_count": len(lost),
-                        "uncaptured_changed_sources": sorted(sources - diagnostics.keys()),
-                        "native_probes": probes, "vocabulary_probes": vocabulary_checks,
-                        "sources": _source_comparisons(snapshot, baseline, candidate, baseline_rows, candidate_rows,
-                                                       diagnostics, probes, sources, start, end, identities),
-                        "cost_basis": "native request counts against the frozen baseline"}}
+    return result
 
 
 def verify_candidate(snapshot: dict, baseline: Config, candidate: Config, *, labels: Iterable[dict] = (),

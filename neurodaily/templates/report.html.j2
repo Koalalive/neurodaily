@@ -590,7 +590,7 @@ body.editorial .prompt {
           {% set state = h.get('status') or ('ok' if h.get('ok') else 'failed') %}
           {% set candidates = h.get('candidate_count', h.get('candidates')) %}
           {% set queries = h.get('queries') or ([h.query] if h.get('query') else []) %}
-          <tr>
+          <tr{% if state in ('failed', 'timeout', 'limited', 'partial', 'unknown') %} data-agent-source="{{ h.source }}"{% endif %}>
             <td data-no-i18n>{{ h.source }}</td>
             <td><span class="{{ 'ok' if state == 'ok' else 'bad' if state in ('failed', 'timeout', 'limited', 'partial') else 't' }}">{{ state_labels.get(state, state) }}</span></td>
             <td>{{ candidates if candidates is not none else '—' }}</td>

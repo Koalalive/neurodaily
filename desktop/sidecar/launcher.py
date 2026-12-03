@@ -78,9 +78,21 @@ def main() -> None:
     home = app_home()
     os.environ["NEURODAILY_HOME"] = str(home)
     os.environ["NEURODAILY_NO_OPEN"] = "1"
-    first_run = prepare_home(home)
+    from neurodaily.workspace_service import ListenerUnavailable, reserve_listeners
 
     port = int(os.environ.get("NEURODAILY_PORT") or 0)
+    try:
+        with reserve_listeners("127.0.0.1", port) as listeners:
+            start_server(home, managed, listeners)
+    except ListenerUnavailable as exc:
+        print(f"[neurodaily] {exc}", file=sys.stderr, flush=True)
+        print(f"NEURODAILY_BIND_ERROR={port}", flush=True)
+        raise SystemExit(1) from None
+
+
+def start_server(home, managed, listeners) -> None:
+    first_run = prepare_home(home)
+    port = listeners[0].getsockname()[1]
     print(f"NEURODAILY_HOME={home}", flush=True)
     print(f"NEURODAILY_FIRST_RUN={1 if first_run else 0}", flush=True)
     if os.name == "nt" and managed:
@@ -109,7 +121,7 @@ def main() -> None:
 
     app = create_app(str(home / "config" / "config.json"), desktop=True, open_report_browser=not managed)
     server = DesktopServer(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="info"))
-    server.run()
+    server.run(sockets=listeners)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,9 @@
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from datetime import date, timedelta
 import importlib.util
+import json
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
@@ -9,12 +12,12 @@ from unittest.mock import patch
 import httpx
 from fastapi.testclient import TestClient
 
-from neurodaily.config import DEFAULT_CONFIG
-from neurodaily.optimization import Optimizer, pareto
+from neurodaily.config import DEFAULT_CONFIG, OPTIONAL_SOURCES
+from neurodaily.optimization import Optimizer, _drafts_from_message, _propose, pareto
 from neurodaily.optimization_api import router
 from neurodaily.optimization_evidence import CAPTURE_VERSION
 from neurodaily.optimization_store import LabelsChanged, Store
-from neurodaily.sources import http as source_http
+from neurodaily.sources import BUILTIN, http as source_http
 
 
 def result(recall, information, errors=1, cost=1):
@@ -36,6 +39,65 @@ class SearchOptimizationTests(unittest.TestCase):
         self.store = Store(self.directory / "optimizer.db")
         self.optimizer = Optimizer(str(self.path), self.store)
         self.scope, _ = self.optimizer.current()
+
+    def test_draft_parser_accepts_complete_json_with_common_gateway_wrappers(self):
+        payload = '{"candidates":[{"title":"Trial","patch":{"search":{"query":"memory"}}}]}'
+        wrapped = "Draft follows.\n```json\n" + payload + "\n```\nEnd of draft."
+        for content in (payload, wrapped, [{"type": "text", "text": payload}]):
+            with self.subTest(content=content):
+                draft, = _drafts_from_message({"content": content})
+                self.assertEqual(draft["patch"]["search"]["query"], "memory")
+        self.assertEqual(_drafts_from_message({"content": '{"candidates": []}'}), [])
+
+    def test_draft_parser_exposes_safe_failures_for_truncation_blank_and_invalid_json(self):
+        cases = [
+            ({"finish_reason": "length", "content": '{"candidates": ['}, "长度上限"),
+            ({"finish_reason": "content_filter", "content": ""}, "拦截"),
+            ({"finish_reason": "stop", "content": "   "}, "空草案"),
+            ({"content": '{"candidates": draft-secret'}, "无法解析为 JSON"),
+            ({"content": '{"candidates": ["unknown"]}'}, "缺少配置补丁"),
+        ]
+        for message, expected in cases:
+            with self.subTest(expected=expected), self.assertRaisesRegex(ValueError, expected) as error:
+                _drafts_from_message(message)
+            self.assertNotIn("draft-secret", str(error.exception))
+
+    def test_propose_requests_json_and_falls_back_only_for_an_unsupported_json_option(self):
+        fixture = {"base_url": "https://model.example.test/v1", "model": "fixture", "max_tokens": 6000}
+        request = httpx.Request("POST", fixture["base_url"] + "/chat/completions")
+        response = httpx.Response(400, text="Unsupported parameter: response_format", request=request)
+        unsupported = httpx.HTTPStatusError("unsupported", request=request, response=response)
+        run = {"id": "a" * 32, "round": 1, "allow_tradeoffs": False, "model_max_tokens": 12000}
+        with patch("neurodaily.optimization.ai_summary.load_cfg", return_value=fixture), \
+             patch("neurodaily.optimization.ai_summary.api_key", return_value="sample"), \
+             patch("neurodaily.optimization.ai_summary._chat_request",
+                   side_effect=[unsupported, {"content": '{"candidates":[]}'}]) as model:
+            self.assertEqual(_propose(run, {}, [], self.base), [])
+        first, second = model.call_args_list
+        self.assertEqual(first.kwargs["response_format"], {"type": "json_object"})
+        self.assertEqual(first.args[4], 12000)
+        self.assertEqual(second.args[4], 12000)
+        self.assertIsNone(second.kwargs["response_format"])
+
+    def test_incomplete_response_interrupts_drafting_without_discarding_finished_trials(self):
+        run = self.optimizer.launch("Improve recall")
+        trial = {"id": "fixture", "version": "baseline-fixture", "title": "Earlier trial"}
+        evidence = {"version": CAPTURE_VERSION, "sources": [], "window": {}, "captures": {}}
+        self.store.update(self.scope, run["id"], {"stage": "propose", "round": 1,
+                                                 "snapshot": evidence, "trials": [trial]})
+        provider = {"base_url": "https://model.example.test/v1", "model": "fixture", "max_tokens": 8000}
+        with patch("neurodaily.optimization.public_evidence", return_value=evidence), \
+             patch("neurodaily.optimization.ai_summary.load_cfg", return_value=provider), \
+             patch("neurodaily.optimization.ai_summary.api_key", return_value="sample"), \
+             patch("neurodaily.optimization.ai_summary._chat_request",
+                   return_value={"finish_reason": "length", "content": '{"candidates":['}) as model:
+            self.optimizer.tick(Event())
+        self.assertIsNone(model.call_args.args[4])
+        saved = self.store.get(self.scope, run["id"])
+        self.assertEqual((saved["status"], saved["stage"], saved["round"]), ("interrupted", "propose", 1))
+        self.assertEqual(saved["trials"], [trial])
+        self.assertIn("长度上限", saved["error"])
+        model.assert_called_once()
 
     @contextmanager
     def fake_trials(self):
@@ -147,6 +209,133 @@ class SearchOptimizationTests(unittest.TestCase):
         self.assertEqual(page.json(), {"total": 51, "records": [{"ids": ["pmid:50"]}]})
         holdout = client.get(path, params={"phase": "holdout", "direction": "lost"})
         self.assertEqual(holdout.json(), {"total": 1, "records": [{"ids": ["pmid:2"]}]})
+
+    def test_plan_is_offline_and_confirmed_scope_cannot_change(self):
+        from fastapi import FastAPI
+
+        app = FastAPI()
+        app.include_router(router(self.optimizer))
+        client = TestClient(app)
+        endpoint = "/api/optimization"
+        payload = {"text": "Keep the articles from PubMed", "rounds": 2, "max_sources": 1}
+        with patch("neurodaily.optimization.capture_evidence") as capture, \
+                patch("neurodaily.optimization._propose") as model:
+            first = client.post(f"{endpoint}/plan", json=payload)
+            second = client.post(f"{endpoint}/plan", json=payload)
+        self.assertEqual(first.status_code, 200)
+        preview = first.json()
+        self.assertEqual(preview, second.json())
+        self.assertEqual(preview["sources"], [{"enabled": True, "name": "pubmed"}])
+        self.assertEqual(preview["budget"]["rounds"], 2)
+        self.assertIsNone(preview["budget"]["model_max_tokens"])
+        self.assertEqual((date.fromisoformat(preview["evidence_window"]["end"])
+                          - date.fromisoformat(preview["evidence_window"]["start"])).days, 29)
+        self.assertFalse(self.store.path.exists())
+        capture.assert_not_called()
+        model.assert_not_called()
+        guard = {"expected_base_version": preview["base_version"],
+                 "expected_plan_fingerprint": preview["plan_fingerprint"]}
+        changed_scope = client.post(f"{endpoint}/messages", json={**payload, **guard, "max_sources": 2})
+        self.assertEqual(changed_scope.status_code, 409)
+        custom = {**payload, "model_max_tokens": 12000}
+        self.assertEqual(client.post(f"{endpoint}/messages", json={**custom, **guard}).status_code, 409)
+        custom_plan = client.post(f"{endpoint}/plan", json=custom).json()
+        self.assertEqual(custom_plan["budget"]["model_max_tokens"], 12000)
+        custom_guard = {**guard, "expected_plan_fingerprint": custom_plan["plan_fingerprint"]}
+        accepted = client.post(f"{endpoint}/messages", json={**custom, **custom_guard})
+        self.assertEqual(accepted.status_code, 200)
+        self.assertEqual(accepted.json()["run"]["model_max_tokens"], 12000)
+        run = self.store.get(self.scope, accepted.json()["run"]["id"])
+        self.assertEqual(run["model_max_tokens"], 12000)
+        self.assertEqual(run["evidence_plan"], custom_plan)
+        for invalid in (0, -1, True, 1.5):
+            with self.subTest(model_max_tokens=invalid):
+                self.assertEqual(client.post(f"{endpoint}/plan", json={**payload, "model_max_tokens": invalid}).status_code,
+                                 422)
+        self.optimizer.command(run["id"], "cancel")
+        self.base.global_keywords = ["Revised offline"]
+        self.base.save(str(self.path))
+        self.assertEqual(client.post(f"{endpoint}/messages", json={**payload, **guard}).status_code, 409)
+        self.assertEqual(client.post(f"{endpoint}/messages", json=payload).status_code, 200)
+
+    @unittest.skipUnless(importlib.util.find_spec("langgraph"), "LangGraph dependencies unavailable")
+    def test_same_run_reassesses_each_frozen_window_after_restart(self):
+        from fastapi import FastAPI
+
+        self.base.sources = {name: {"enabled": name == "pubmed"} for name in set(BUILTIN) | set(OPTIONAL_SOURCES)}
+        self.base.journals = []
+        self.base.search = {"query": "TI=attention"}
+        self.base.save(str(self.path))
+        proposal = {"title": "Include memory", "patch": {"search": {"query": "TI=attention OR TI=memory"}}}
+        today = date.today()
+
+        def fetch(config, name, start, end, *, broad=False):
+            rows = [{"title": title, "source": name, "kind": "paper", "date": (today - timedelta(days=age)).isoformat(),
+                     "url": "", "extra": {"pmid": identifier}}
+                    for title, identifier, age in [("Attention", "1", 17), ("Memory", "2", 16),
+                                                   ("Attention", "3", 5), ("Memory", "4", 4)]]
+            rows = [row for row in rows if start <= row["date"] <= end and (
+                broad or config.search["query"] != "TI=attention" or row["title"] == "Attention")]
+            return rows, {"status": "ok", "coverage": "full", "captured": len(rows), "request_count": 1}
+
+        run = self.optimizer.launch("Review memory research", max_sources=1, rounds=1)
+        run_id = run["id"]
+        endpoint = f"/api/optimization/runs/{run_id}"
+
+        def restart():
+            optimizer = Optimizer(str(self.path), Store(self.store.path))
+            app = FastAPI()
+            app.include_router(router(optimizer))
+            return optimizer, TestClient(app)
+
+        with patch("neurodaily.optimization_evidence._fetch", side_effect=fetch) as source, \
+                patch("neurodaily.optimization.recent_history", return_value=[]), \
+                patch("neurodaily.optimization._propose", return_value=[proposal]) as model:
+            self.optimizer.tick(Event())
+            optimizer, client = restart()
+            state = optimizer.state()["run"]
+            self.assertEqual(state["status"], "awaiting_labels")
+            self.assertEqual(state["label_gate"], {"phase": "development", "candidate_count": 1,
+                                                   "needed_count": 2, "labels_changed": False})
+            self.assertEqual(client.post("/api/optimization/messages", json={"text": "Replace this trial"}).status_code,
+                             409)
+            self.assertEqual(client.post(f"{endpoint}/reassess", json={}).status_code, 409)
+            self.assertEqual(client.post(f"{endpoint}/cancel").json()["run"]["status"], "cancelled")
+            self.assertEqual(client.post(f"{endpoint}/resume").json()["run"]["status"], "awaiting_labels")
+            optimizer.tick(Event())
+            self.assertEqual(source.call_count, 5)
+            draft_id = optimizer.state()["trial_diagnostics"][0]["id"]
+
+            def needed(phase):
+                return client.get(f"{endpoint}/trials/{draft_id}/records",
+                                  params={"phase": phase, "direction": "needed"}).json()["records"]
+
+            self.assertEqual({tuple(row["ids"]) for row in needed("development")}, {("pmid:1",), ("pmid:2",)})
+            client.post("/api/optimization/labels", json={"ids": ["pmid:1"], "relevant": False})
+            result = client.post(f"{endpoint}/reassess", json={})
+            self.assertEqual(result.json()["run"]["status"], "queued")
+            optimizer.tick(Event())
+            self.assertEqual(source.call_count, 5)
+            self.assertEqual(optimizer.state()["run"]["label_gate"]["needed_count"], 1)
+            client.post("/api/optimization/labels", json={"ids": ["pmid:2"], "relevant": True})
+            self.assertEqual(client.post(f"{endpoint}/reassess").status_code, 200)
+            optimizer.tick(Event())
+            self.assertEqual(source.call_count, 6)
+            self.assertEqual(optimizer.state()["run"]["label_gate"]["phase"], "holdout")
+            self.assertEqual(needed("holdout")[0]["ids"], ["pmid:4"])
+
+            optimizer, client = restart()
+            client.post("/api/optimization/labels", json={"ids": ["pmid:4"], "relevant": True})
+            self.assertEqual(client.post(f"{endpoint}/reassess").status_code, 200)
+            optimizer.tick(Event())
+            reviewed = optimizer.state()["run"]
+            self.assertEqual(reviewed["id"], run_id)
+            self.assertEqual(reviewed["status"], "review")
+            self.assertEqual(reviewed["candidates"][0]["details"]["relevant_added_count"], 1)
+            self.assertEqual(reviewed["candidates"][0]["metrics"]["relevant_records"], 1)
+            self.assertNotIn("_observation", reviewed["candidates"][0])
+            self.assertEqual(source.call_count, 6)
+            model.assert_called_once()
 
     def test_status_uses_projection_and_revision_tracks_visible_changes(self):
         from fastapi import FastAPI
@@ -271,16 +460,71 @@ class SearchOptimizationTests(unittest.TestCase):
                 self.assertLessEqual(sent[0]["read"], 1)
                 self.assertEqual(use["reason"], None if stop_early else "online_time_budget_exhausted")
 
-    def test_report_feedback_changes_label_and_prioritizes_sources_in_next_trial(self):
+    def test_report_feedback_requires_explicit_opt_in_and_is_frozen_in_the_plan(self):
         self.store.record_feedback(self.scope, ["pmid:15"], False, "2026-11-11",
                                    report_id=20, record_key="article-token", title="Result", source="biorxiv",
                                    journal="", rules=["tag:test"])
-        requested = self.optimizer.launch("Check the topic")
+        default = self.optimizer.plan("Check the topic")
+        self.assertEqual(default["report_feedback"], {"enabled": False, "count": 0})
+        opted_in = self.optimizer.plan("Check the topic", use_report_feedback=True)
+        self.assertEqual(opted_in["report_feedback"], {"enabled": True, "count": 1})
+        self.assertNotEqual(default["plan_fingerprint"], opted_in["plan_fingerprint"])
+        requested = self.optimizer.launch("Check the topic", use_report_feedback=True,
+                                         expected_plan_fingerprint=opted_in["plan_fingerprint"])
         self.assertIn("biorxiv", requested["focus_sources"])
         self.assertEqual(requested["report_feedback"][0]["rules"], ["tag:test"])
-        self.assertEqual(requested["labels"], [{"ids": ["pmid:15"], "relevant": False, "date": "2026-11-11"}])
+        self.assertEqual(requested["report_feedback"][0]["report_id"], 20)
+        self.assertEqual(requested["labels"], [])
         self.assertEqual(self.store.report_feedback(self.scope, 20), {"article-token": False})
         self.assertEqual(self.store.report_feedback("other", 20), {})
+        self.store.record_feedback(self.scope, ["pmid:15"], True, "2026-11-12",
+                                   report_id=21, record_key="article-token", title="Result", source="biorxiv",
+                                   journal="", rules=[])
+        self.assertTrue(self.store.report_feedback(self.scope, 21)["article-token"])
+        self.assertFalse(self.store.report_feedback(self.scope, 20)["article-token"])
+        self.assertEqual(self.optimizer.state()["report_feedback"], requested["report_feedback"])
+
+    def test_legacy_report_votes_are_isolated_from_new_trials(self):
+        legacy_path = self.directory / "legacy.db"
+        with closing(sqlite3.connect(legacy_path)) as conn, conn:
+            conn.executescript("""CREATE TABLE labelled_records (
+                scope TEXT, record_id TEXT, label_id TEXT, relevant INTEGER, report_date TEXT,
+                PRIMARY KEY(scope, record_id));
+                CREATE TABLE report_feedback (id INTEGER PRIMARY KEY, scope TEXT, report_id INTEGER,
+                record_key TEXT, relevant INTEGER, record_ids TEXT, report_date TEXT, title TEXT,
+                source TEXT, journal TEXT, rules TEXT, created_at TEXT);""")
+            conn.executemany("INSERT INTO labelled_records VALUES (?, ?, ?, ?, ?)", [
+                (self.scope, "pmid:15", "report-label", 1, "2026-11-11"),
+                (self.scope, "doi:15", "report-label", 1, "2026-11-11"),
+                (self.scope, "pmid:16", "manual-label", 0, "2026-11-11"),
+            ])
+            conn.execute("INSERT INTO report_feedback VALUES (1, ?, 20, 'article-token', 1, ?, ?, 'Vote', '', '', '[]', '')",
+                         (self.scope, json.dumps(["pmid:15"]), "2026-11-11"))
+        store = Store(legacy_path)
+        self.assertEqual(store.labels(self.scope), [{"ids": ["pmid:16"], "relevant": False, "date": "2026-11-11"}])
+        self.assertEqual(len(store.labels(self.scope, legacy=True)), 2)
+        self.assertEqual(store.report_feedback(self.scope, 20), {"article-token": True})
+        store.label(self.scope, ["pmid:15", "doi:15"], False, "2026-11-12")
+        self.assertIn({"ids": ["doi:15", "pmid:15"], "relevant": False, "date": "2026-11-12"}, store.labels(self.scope))
+
+    def test_model_receives_opted_in_feedback_without_holdout_excerpts(self):
+        fixture = {"base_url": "https://model.example.test/v1", "model": "fixture"}
+        run = {"id": "a" * 32, "round": 0, "allow_tradeoffs": False, "use_report_feedback": True,
+               "report_feedback": [{"source": "pubmed", "relevant": False, "report_date": "2026-11-01", "title": "Earlier vote"},
+                                   {"source": "pubmed", "relevant": True, "report_date": "2026-11-19", "title": "Holdout vote"}]}
+        evidence = {"window": {"development_end": "2026-11-15"}, "sources": [
+            {"source": "pubmed", "examples": [{"date": "2026-11-01", "details": {"summary": "UI only"}}]}]}
+        with patch("neurodaily.optimization.ai_summary.load_cfg", return_value=fixture), \
+             patch("neurodaily.optimization.ai_summary.api_key", return_value="sample"), \
+             patch("neurodaily.optimization.ai_summary._chat_request", return_value={"content": '{"candidates":[]}'}) as model:
+            _propose(run, evidence, [], self.base)
+            _propose({**run, "use_report_feedback": False}, evidence, [], self.base)
+        enabled, disabled = [json.loads(call.args[3][-1]["content"]) for call in model.call_args_list]
+        self.assertEqual([item["title"] for item in enabled["report_feedback"]], ["Earlier vote"])
+        self.assertEqual({row["label"]: row["count"] for row in enabled["report_preferences_by_source"]},
+                         {"starred": 1, "irrelevant": 1})
+        self.assertNotIn("details", enabled["source_evidence"][0]["examples"][0])
+        self.assertEqual((disabled["report_feedback"], disabled["report_preferences_by_source"]), ([], []))
 
     def test_conversation_scoping_controls_and_label_aliases(self):
         from fastapi import FastAPI
@@ -306,8 +550,7 @@ class SearchOptimizationTests(unittest.TestCase):
         self.assertEqual(client.get(f"/api/optimization?conversation_id={first}").status_code, 404)
         self.assertEqual(client.post(f"/api/optimization/runs/{run}/resume").status_code, 404)
         self.assertFalse(self.store.labels(self.optimizer.current()[0]))
-        client.post("/api/optimization/preferences", json={"enabled": False})
-        self.assertEqual(client.post("/api/optimization/messages", json={"text": "Use AI"}).status_code, 409)
+        self.assertEqual(client.post("/api/optimization/messages", json={"text": "Use AI"}).status_code, 200)
 
     def test_tradeoff_requires_permission_and_incomplete_trial_is_ineligible(self):
         strict = {"id": "strict", **result(0.75, 2)}

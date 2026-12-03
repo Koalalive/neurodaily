@@ -44,8 +44,8 @@ class DeliveryReceiptTests(unittest.TestCase):
         return str(history.record_run("fixture", self.result.config_profile, "completed", date, date))
 
     def test_email_attachment_name_has_time_brand_and_profile(self):
-        from neurodaily.delivery import _email_attachment_name
-        self.assertEqual(_email_attachment_name(self.result),
+        from neurodaily.mailer import report_attachment
+        self.assertEqual(report_attachment(self.result, self.report).filename,
                          "2026-11-21_120000_NeuroDaily_neuro.html")
 
     def test_accepted_and_refused_email_are_distinct_and_only_refused_email_is_retried(self):

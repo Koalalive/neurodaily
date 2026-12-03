@@ -1,6 +1,7 @@
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
@@ -35,13 +36,27 @@ class BillingTests(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         self.directory = stack.enter_context(tempfile.TemporaryDirectory())
-        stack.enter_context(mock.patch.object(api_billing, "DEFAULT_DIRS", {"output": self.directory}))
+        stack.enter_context(mock.patch.object(api_billing, "runtime_output_dir", return_value=Path(self.directory)))
 
     def request(self, **kwargs):
         args = {"base_url": BASE, "model": MODEL, "key": KEY,
                 "messages": [{"role": "user", "content": "Unique unpublished prompt text."}],
                 "max_tokens": 50, "timeout": 3, **kwargs}
         return ai_summary._chat_request(**args)
+
+    def test_chat_completion_exposes_finish_reason_with_original_content(self):
+        response = httpx.Response(200, json={
+            "choices": [{"finish_reason": "length", "message": {"content": '{"candidates":['}}],
+        }, request=httpx.Request("POST", BASE + "/chat/completions"))
+        with mock.patch.object(ai_summary.httpx, "post", return_value=response):
+            self.assertEqual(self.request(), {"content": '{"candidates":[', "finish_reason": "length"})
+
+    def test_chat_completion_omits_unspecified_max_tokens(self):
+        with mock.patch.object(ai_summary.httpx, "post", return_value=_reply()) as post:
+            self.request(max_tokens=None)
+            self.assertNotIn("max_tokens", post.call_args.kwargs["json"])
+            self.request(max_tokens=12000)
+            self.assertEqual(post.call_args.kwargs["json"]["max_tokens"], 12000)
 
     def test_settings_are_normalized_and_saved_as_a_patch(self):
         self.assertEqual(api_billing.load_settings(), {"geo_enabled": False, "rates": []})
