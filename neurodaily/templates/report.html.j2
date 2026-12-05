@@ -540,8 +540,15 @@ body.editorial .prompt {
       {% endfor %}
     </div>
     <div class="toolbar">
+      {% if campus_report %}
+      <a class="btn ghost" href="/">{{ {'en': 'Personal dashboard', 'ru': 'Личный кабинет'}.get(language, '个人控制台') }}</a>
+      {% if campus_report == 'demo' %}
+      <span class="task-context">{{ {'en': 'Sample report', 'ru': 'Пример отчёта'}.get(language, '样例日报') }}</span>
+      {% endif %}
+      {% else %}
       <button class="btn" id="runNow" type="button">▸ 检索</button>
       <a class="btn ghost" id="histLink" href="/history">历史</a>
+      {% endif %}
       {% if result.task_name %}<span class="task-context" data-no-i18n>{{ result.task_name }}</span>{% endif %}
     </div>
   </div>

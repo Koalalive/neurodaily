@@ -117,6 +117,7 @@ def _run_once(args, *, demo: bool) -> int:
                 print(f"    - {error}", file=sys.stderr)
             return 1
 
+    result.report_locale = cfg.output.get("report_language") or "zh"
     fmt = cfg.output.get("filename_format") or "neurodaily_%Y-%m-%d.html"
     default_name = datetime.now().strftime(fmt)
     if demo:
@@ -226,6 +227,12 @@ def _serve_workspace(args, run_server) -> int:
 
 def cmd_serve(args) -> int:
     return _serve_workspace(args, _run_serve)
+
+
+def cmd_campus(args) -> int:
+    from .campus import serve_campus
+
+    return serve_campus(args)
 
 
 def _run_serve(args, config_path: Path, listeners) -> int:
@@ -1091,6 +1098,11 @@ def build_parser() -> argparse.ArgumentParser:
     web_p.add_argument("--config", default=argparse.SUPPRESS,
                        help="config path for this instance (can be used after the subcommand)")
     web_p.set_defaults(func=cmd_web)
+
+    campus_p = sub.add_parser("campus", help="serve personal jAccount dashboards behind an HTTPS proxy")
+    campus_p.add_argument("--port", type=_valid_web_port, default=8041)
+    campus_p.add_argument("--data-dir", default="~/neurodaily-campus")
+    campus_p.set_defaults(func=cmd_campus)
 
     cfg_p = sub.add_parser("config", help="view or init config")
     cfg_sub = cfg_p.add_subparsers(dest="config_action", required=True)

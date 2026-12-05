@@ -85,6 +85,25 @@ launchctl load  -w ~/Library/LaunchAgents/com.neurodaily.daily.plist    # 恢复
 
 ---
 
+## 校园版个人控制台
+
+校园版使用学校开放平台的授权码和 Profile API 登录。申请 `basic` 权限并登记 HTTPS 回调地址 `https://<校园域名>/auth/callback`。通过服务管理器注入以下环境变量。
+
+| 变量 | 用途 |
+|---|---|
+| `NEURODAILY_CAMPUS_ORIGIN` | 浏览器访问的 HTTPS 源地址，无尾部斜线 |
+| `NEURODAILY_JACCOUNT_CLIENT_ID` | 校方发放的应用标识 |
+| `NEURODAILY_JACCOUNT_CLIENT_SECRET` | 校方发放的应用密钥 |
+| `NEURODAILY_JACCOUNT_ALLOWED_ACCOUNTS` | 可选，逗号分隔的试点账号白名单。未设置时接受有个人身份的 jAccount |
+
+```bash
+neurodaily campus --port 8041 --data-dir /var/lib/neurodaily-campus
+```
+
+使用独立服务账号运行。数据目录由该账号持有且权限为 `0700`。HTTPS 反向代理保留公共域名的 `Host` 头并转发至 `127.0.0.1:8041`。为 `/auth/callback` 关闭含查询字符串的代理访问日志。服务重启后用户重新登录，个人设置和历史日报保存在数据目录中。
+
+用户可分别选择研究预设、关键词、高级检索式和日报语言，并运行真实检索或生成离线样例。首版使用现有文件和 SQLite 检索存储，每个账号拥有独立数据目录。当前开放手动检索和日报查看。校园定时任务及本人邮箱代发需单独接入。
+
 ## 2. 配置（config.json）
 
 配置文件位置（gitignored，属个人数据）：
