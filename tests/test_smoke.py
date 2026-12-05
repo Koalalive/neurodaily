@@ -211,7 +211,8 @@ class ConfigOpsTests(unittest.TestCase):
             json.dump(DEFAULT_CONFIG().to_dict(), f)
         ok, errs, _ = config_ops.apply_patch(path, {"profile": "oncology"})
         self.assertTrue(ok, errs)
-        self.assertEqual(json.load(open(path))["profile"], "oncology")
+        with open(path) as f:
+            self.assertEqual(json.load(f)["profile"], "oncology")
 
     def test_invalid_patch_rejected(self):
         d = tempfile.mkdtemp()
@@ -1147,9 +1148,12 @@ class DesktopScheduleTests(unittest.TestCase):
                  mock.patch("neurodaily.config.DEFAULT_DIRS", {"output": folder, "config": folder}):
                 history.init_db()
                 due = datetime(2026, 11, 25, 8, 0)
-                history.record_run("fp", "neuro", "completed", "2026-11-25T08:00:00",
-                                   "2026-11-25T08:02:00", item_count=1,
-                                   snapshot={"mode": "daily"})
+                run = history.record_run("fp", "neuro", "completed", "2026-11-25T08:00:00",
+                                         "2026-11-25T08:02:00", item_count=1, snapshot={"mode": "daily"})
+                self.assertIsNone(history.desktop_schedule_result("neuro", due))
+                history.set_report_path(run, "daily.html", revision=1, enriching=True)
+                self.assertIsNone(history.desktop_schedule_result("neuro", due))
+                history.set_report_path(run, "daily.html", revision=2)
                 self.assertEqual(history.desktop_schedule_result("neuro", due)["status"], "completed")
 
     def test_desktop_schedule_result_survives_restart_and_distinguishes_slots(self):

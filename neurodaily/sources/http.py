@@ -88,16 +88,19 @@ class _SourceTransport(httpx.HTTPTransport):
         super().__init__(**kwargs)
         self._allow_private = allow_private
 
+    def _addresses(self, request: httpx.Request, host: str, port: int) -> tuple[str, ...]:
+        allow_private = allow_private_sources() if self._allow_private is None else self._allow_private
+        validate_http_url(str(request.url), allow_private=allow_private, resolve=False)
+        return public_addresses(host, port, allow_private,
+                                allow_fake_ip=allow_fake_ip_for_host(host, request.url.scheme))
+
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         # Apply the same policy to the initial request and every redirect. Use
         # the validated address for the connection while preserving TLS SNI.
         try:
-            allow_private = allow_private_sources() if self._allow_private is None else self._allow_private
-            validate_http_url(str(request.url), allow_private=allow_private, resolve=False)
             host = request.url.raw_host.decode("ascii")
             port = request.url.port or (443 if request.url.scheme == "https" else 80)
-            addresses = public_addresses(host, port, allow_private,
-                                         allow_fake_ip=allow_fake_ip_for_host(host, request.url.scheme))
+            addresses = self._addresses(request, host, port)
         except ValueError as exc:
             raise _BlockedSource("Source destination blocked or unresolved", request=request) from exc
         for index, address in enumerate(addresses):

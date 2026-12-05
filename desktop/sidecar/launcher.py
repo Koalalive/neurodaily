@@ -99,6 +99,7 @@ def start_server(home, managed, listeners) -> None:
         from ctypes import windll
         print(f"NEURODAILY_CONSOLE={int(bool(windll.kernel32.GetConsoleWindow()))}", flush=True)
 
+    from neurodaily.web_security import LOCAL_HOSTS
     from neurodaily.webapp import create_app
     import uvicorn
 
@@ -119,8 +120,9 @@ def start_server(home, managed, listeners) -> None:
 
         Thread(target=stop_on_eof, name="neurodaily-parent", daemon=True).start()
 
-    app = create_app(str(home / "config" / "config.json"), desktop=True, open_report_browser=not managed)
-    server = DesktopServer(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="info"))
+    app = create_app(str(home / "config" / "config.json"), desktop=True, open_report_browser=not managed,
+                     allowed_hosts=LOCAL_HOSTS)
+    server = DesktopServer(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="info", proxy_headers=False))
     server.run(sockets=listeners)
 
 

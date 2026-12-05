@@ -107,7 +107,7 @@ class CitationGroundingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             result.config.output["dir"] = directory
             with mock.patch.object(ai_summary, "_call_llm", return_value="事实（R1）。") as call, \
-                 mock.patch.object(ai_summary.httpx, "post") as direct_post:
+                 mock.patch.object(ai_summary._AI_CLIENT, "post") as direct_post:
                 result1 = ai_summary.generate(result, ai_summary.DEFAULT_CFG, api_key_override="test")
                 result2 = ai_summary.generate(result, ai_summary.DEFAULT_CFG, api_key_override="test")
                 self.assertEqual(result1, result2)

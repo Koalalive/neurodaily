@@ -226,24 +226,20 @@ http://127.0.0.1:8032/settings
 
 ### Docker
 
+当前源码构建的容器需要 Web 密码，浏览器用户名为 `neurodaily`。已有部署请复用自己保存的密码。 [Docker 部署说明](docs/DOCKER_AGENT.md)
+
 ```bash
-# 使用本轮发布镜像
-docker pull koalalive/neurodaily:1.0.11
+export NEURODAILY_WEB_PASSWORD="$(openssl rand -hex 24)"
+docker build -t neurodaily:local .
 docker run -d --name neurodaily -p 127.0.0.1:8031:8031 \
+  -e NEURODAILY_WEB_PASSWORD \
   -v "$PWD/config:/app/neurodaily/config" \
   -v "$PWD/output:/app/neurodaily/output" \
-  koalalive/neurodaily:1.0.11
+  neurodaily:local
 # http://127.0.0.1:8031
 ```
 
-本地构建仍可使用：
-
-```bash
-docker build -t neurodaily:local .
-docker run -d --name neurodaily -p 127.0.0.1:8031:8031 neurodaily:local
-```
-
-或：
+也可使用 Compose：
 
 ```bash
 docker compose up --build
@@ -599,12 +595,12 @@ neurodaily/
 ## 测试
 
 ```bash
-.venv/bin/python -m pip install -e '.[test]'
+.venv/bin/python -m pip install -e '.[test,mcp,topics]'
 bash scripts/test_all.sh      # 编译、测试、配置、离线日报、导出与 profile
 make test                     # 同上
 ```
 
-覆盖：配置校验、补丁语义、profile 隔离、渲染置顶、邮件（空收件人/附件上限）、TUI 增删、报告裁剪、366 天长文覆盖、通用 RSS/JSON 源、AI 摘要缓存、路由与安全边界、Docker 容器。
+测试使用临时工作区和模拟服务，覆盖配置、检索恢复、日报历史、投递回执、MCP 和主题建模。CI 在 Linux、macOS 和 Windows 上用本机 TCP 端口验证工作区启停。若本机沙箱禁止监听回环地址，默认跳过这项测试。设置 `NEURODAILY_REQUIRE_LOOPBACK=1` 可要求它实际运行。
 
 详见 [`docs/TESTING.md`](docs/TESTING.md)。CI：GitHub Actions（Python 3.12/3.13）。
 
@@ -673,9 +669,13 @@ Offline demo:
 
 ### Docker
 
+Set a web password and sign in as `neurodaily`. Keep the same password when recreating the container.
+
 ```bash
+export NEURODAILY_WEB_PASSWORD="$(openssl rand -hex 24)"
 docker build -t neurodaily:local .
 docker run -d --name neurodaily -p 127.0.0.1:8031:8031 \
+  -e NEURODAILY_WEB_PASSWORD \
   -v "$PWD/config:/app/neurodaily/config" \
   -v "$PWD/output:/app/neurodaily/output" \
   neurodaily:local
@@ -777,9 +777,13 @@ scripts/start.sh          # http://127.0.0.1:8031
 
 ### Docker
 
+Задайте пароль веб-интерфейса и войдите под именем `neurodaily`. Сохраняйте прежний пароль при пересоздании контейнера.
+
 ```bash
+export NEURODAILY_WEB_PASSWORD="$(openssl rand -hex 24)"
 docker build -t neurodaily:local .
 docker run -d --name neurodaily -p 127.0.0.1:8031:8031 \
+  -e NEURODAILY_WEB_PASSWORD \
   -v "$PWD/config:/app/neurodaily/config" \
   -v "$PWD/output:/app/neurodaily/output" \
   neurodaily:local

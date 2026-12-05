@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import errno
 import json
+import logging
 import os
 import zlib
 from contextlib import closing
@@ -128,26 +129,40 @@ def load_result(run_id: int) -> DigestResult | None:
     if not row or not row[0]:
         return None
     payload = row[0]
-    data = json.loads(zlib.decompress(payload) if isinstance(payload, bytes) else payload)
-    items = [Item(**item) for item in data["items"]]
-    data["items"] = items
-    data["sections"] = {key: [items[index] for index in group] for key, group in data["sections"].items()}
-    data["config"] = Config.from_dict(data["config"])
-    task = json.loads(row["task"]) if row["task"] else {}
-    data["task_name"] = task.get("name") or task_name(
-        data.get("config_profile", ""), task.get("started_at", data.get("generated_at", "")))
-    return DigestResult(**data, history_id=run_id)
+    try:
+        data = json.loads(zlib.decompress(payload) if isinstance(payload, bytes) else payload)
+        items = [Item(**item) for item in data["items"]]
+        data["items"] = items
+        data["sections"] = {key: [items[index] for index in group] for key, group in data["sections"].items()}
+        data["config"] = Config.from_dict(data["config"])
+        task = json.loads(row["task"]) if row["task"] else {}
+        data["task_name"] = task.get("name") or task_name(
+            data.get("config_profile", ""), task.get("started_at", data.get("generated_at", "")))
+        return DigestResult(**data, history_id=run_id)
+    except (zlib.error, ValueError, TypeError, KeyError, IndexError, AttributeError):
+        logging.getLogger(__name__).warning("Could not read the saved search checkpoint for run %s", run_id)
+        return None
+
+
+def save_cli_result(result: DigestResult) -> None:
+    """Keep the result of a standalone run available to the email worker."""
+    checkpoint = _checkpoint(result)
+    with history._LOCK, closing(history._connect()) as conn, conn:
+        conn.execute("UPDATE search_history SET checkpoint=? WHERE id=?", (checkpoint, result.history_id))
 
 
 def _write(conn, task: dict) -> None:
     conn.execute("UPDATE search_history SET task=?, status=?, finished_at=?, skipped_reason=? WHERE id=?",
                  (_json(task), task["status"], task["finished_at"],
                   task.get("error", "") if task["status"] == "skipped" else "", task["id"]))
-    if task["scheduled_for"] and task["finished_at"] and task["status"] not in {"interrupted", "superseded"}:
+    slot_status = task["status"]
+    if slot_status == "interrupted" and task["stages"].get("report", {}).get("status") == "failed":
+        slot_status = "failed"
+    if task["scheduled_for"] and task["finished_at"] and slot_status not in {"interrupted", "superseded"}:
         conn.execute("INSERT INTO desktop_schedule_runs VALUES (?, ?, ?, ?, ?) "
                      "ON CONFLICT(profile, due) DO UPDATE SET status=excluded.status, "
                      "finished_at=excluded.finished_at, error=excluded.error",
-                     (task["profile"], task["scheduled_for"], task["status"],
+                     (task["profile"], task["scheduled_for"], slot_status,
                       task["finished_at"], task.get("error")))
 
 

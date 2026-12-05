@@ -12,10 +12,13 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
-from .config import Config, DEFAULT_DIRS
+from .config import Config, ConfigurationChanged, config_lock_path
+from .file_lock import file_lock
+from .schema import validate
 from . import ai_summary, mailer, webhooks
 
 FORMAT = "neurodaily.app-settings"
@@ -30,18 +33,69 @@ EMAIL_KEYS = {"enabled", "to", "recipients", "language", "smtp_host", "smtp_port
 SECRET_KEYS = {"password", "api_key", "password_env", "api_key_env", "password_file", "api_key_file"}
 
 
-def _write(path: str, value: Any) -> None:
-    folder = os.path.dirname(path) or "."
-    os.makedirs(folder, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".settings-", suffix=".json", dir=folder)
+def _temporary(path: Path, content: bytes) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".settings-", suffix=".json", dir=path.parent)
+    temporary = Path(name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(value, stream, ensure_ascii=False, indent=2)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+        return temporary
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _encoded(value: Any) -> bytes:
+    return json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+
+
+def _write(path: str, value: Any) -> None:
+    with file_lock(config_lock_path(path)):
+        temporary = _temporary(Path(path), _encoded(value))
+        try:
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _install_settings(cfg: Config, config_path: str, version: str, writes: dict[str, Any]) -> None:
+    """Stage the whole import and restore service settings if commit fails."""
+    staged = []
+    installed = []
+    preserve = set()
+    try:
+        for name, value in writes.items():
+            target = Path(name)
+            replacement = _temporary(target, _encoded(value))
+            staged.append((target, replacement, None))
+            try:
+                previous = target.read_bytes()
+            except FileNotFoundError:
+                pass
+            else:
+                staged[-1] = (target, replacement, _temporary(target, previous))
+        for target, replacement, backup in staged:
+            replacement.replace(target)
+            installed.append((target, backup))
+        cfg.save(config_path, expected_version=version)
+    except BaseException:
+        for target, backup in reversed(installed):
+            try:
+                if backup is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    backup.replace(target)
+            except OSError:
+                preserve.add(backup)
+        if preserve:
+            raise OSError("导入写入失败，部分应用设置未能回滚。请检查配置目录内的 .settings- 备份。") from None
+        raise
     finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+        for _target, replacement, backup in staged:
+            replacement.unlink(missing_ok=True)
+            if backup is not None and backup not in preserve:
+                backup.unlink(missing_ok=True)
 
 
 def _json(path: str) -> dict:
@@ -122,6 +176,19 @@ def import_settings(document: Any, config_path: str | None = None, *, expected_v
     if not isinstance(settings, dict):
         raise ValueError("settings must be an object")
 
+    config_path = config_path or Config.default_path()
+    paths = {"email": mailer.CFG_PATH, "ai": ai_summary.CFG_PATH,
+             "webhooks": webhooks.CFG_PATH, "ui": _ui_path(config_path)}
+    selected = {config_lock_path(paths[key]) for key in settings.keys() & paths.keys()}
+    if config_lock_path(config_path) in selected:
+        raise ValueError("检索配置与应用设置不能使用同一个文件。")
+    with ExitStack() as locks:
+        for path in sorted(selected):
+            locks.enter_context(file_lock(path))
+        return _import_settings(settings, config_path, paths, expected_version)
+
+
+def _import_settings(settings: dict, config_path: str, paths: dict[str, str], expected_version: str | None) -> dict:
     hooks = settings.get("webhooks")
     if "webhooks" in settings and not isinstance(hooks, dict):
         raise ValueError("settings.webhooks must be an object")
@@ -141,20 +208,17 @@ def import_settings(document: Any, config_path: str | None = None, *, expected_v
         mailer.validate_smtp_change(saved, email)
 
     cfg = Config.load(config_path)
-    baseline_version = expected_version if expected_version is not None else cfg.version()
+    baseline_version = cfg.version()
+    if expected_version is not None and expected_version != baseline_version:
+        raise ConfigurationChanged
     if "output" in settings:
         cfg.output = _merge(cfg.output, settings["output"], OUTPUT_KEYS)
     if "scheduled" in settings:
-        current = dict(cfg.scheduled or {})
-        incoming = settings["scheduled"]
-        if not isinstance(incoming, dict):
-            raise ValueError("settings.scheduled must be an object")
-        for key in SCHEDULE_KEYS:
-            if key in incoming:
-                current[key] = incoming[key]
-        cfg.scheduled = current
-    cfg.save(config_path, expected_version=baseline_version)
+        cfg.scheduled = _merge(cfg.scheduled or {}, settings["scheduled"], SCHEDULE_KEYS)
+    if errors := validate(cfg.to_dict()):
+        raise ValueError(errors[0])
 
+    writes = {}
     if isinstance(email, dict):
         if isinstance(email.get("recipients"), list):
             email["recipients"] = [
@@ -164,17 +228,18 @@ def import_settings(document: Any, config_path: str | None = None, *, expected_v
                 for row in email["recipients"] if isinstance(row, dict) and row.get("address")
             ]
             email["to"] = [row["address"] for row in email["recipients"]]
-        _write(mailer.CFG_PATH, email)
+        writes[paths["email"]] = email
 
     if hook_updates:
         current = webhooks.load_cfg()
         current.update(hook_updates)
-        _write(webhooks.CFG_PATH, current)
+        writes[paths["webhooks"]] = current
 
     if isinstance(ai, dict):
-        _write(ai_summary.CFG_PATH, ai)
+        writes[paths["ai"]] = ai
 
     ui = settings.get("ui")
     if isinstance(ui, dict) and ui.get("language") in {"zh", "en", "ru"}:
-        _write(_ui_path(config_path), {"language": ui["language"]})
+        writes[paths["ui"]] = {"language": ui["language"]}
+    _install_settings(cfg, config_path, baseline_version, writes)
     return {"ok": True, "profile": cfg.profile}

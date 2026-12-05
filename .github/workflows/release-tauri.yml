@@ -82,6 +82,17 @@ jobs:
         shell: pwsh
         run: ./desktop/build_sidecar.ps1
 
+      - name: Audit the Sidecar build environment
+        shell: bash
+        run: |
+          sidecar_python=.venv/bin/python
+          if [ "$RUNNER_OS" = Windows ]; then
+            sidecar_python=.venv/Scripts/python.exe
+          fi
+          "$sidecar_python" -m pip freeze --exclude-editable > sidecar-requirements.txt
+          python -m pip install 'pip-audit==2.10.1'
+          python -m pip_audit --disable-pip --no-deps -r sidecar-requirements.txt
+
       - name: Smoke test frozen sidecar
         run: python desktop/sidecar/smoke.py desktop/tauri/src-tauri/binaries/neurodaily-server-${{ matrix.target }}${{ runner.os == 'Windows' && '.exe' || '' }}
 

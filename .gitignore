@@ -32,6 +32,7 @@ config/ai_summary.json
 .env.*
 !.env.example
 config/ui.json
+.settings-*.json
 
 # desktop / Tauri build artifacts
 build/

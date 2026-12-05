@@ -1,5 +1,6 @@
 import unittest
 import os
+from stat import S_IMODE
 from pathlib import Path
 import socket
 from tempfile import TemporaryDirectory
@@ -7,7 +8,7 @@ from unittest.mock import patch
 
 import httpx
 
-from neurodaily.security import (allow_fake_ip_for_host, external_url, public_addresses,
+from neurodaily.security import (allow_fake_ip_for_host, external_url, public_addresses, read_private_text,
                                   trusted_fake_ip_host, validate_http_url, validate_label, within)
 from neurodaily.sources.http import _SourceTransport
 
@@ -79,6 +80,78 @@ class SecurityGuardTests(unittest.TestCase):
             root = Path(directory)
             self.assertTrue(within(root, root / "report.html"))
             self.assertFalse(within(root, root / ".." / "outside.html"))
+
+    @unittest.skipIf(os.name == "nt", "POSIX mode bits")
+    def test_loading_old_credential_file_tightens_mode_without_changing_content(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "credentials.json"
+            path.write_text('{"example":true}', encoding="utf-8")
+            path.chmod(0o644)
+            self.assertEqual(read_private_text(str(path)), '{"example":true}')
+            self.assertEqual(S_IMODE(path.stat().st_mode), 0o600)
+            path.chmod(0o400)
+            self.assertEqual(read_private_text(str(path)), '{"example":true}')
+            self.assertEqual(S_IMODE(path.stat().st_mode), 0o400)
+
+    def test_model_connections_validate_dns_and_pin_the_address(self):
+        from neurodaily import ai_summary
+
+        def dns(host, port, **kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (dns.address, port))]
+
+        with (patch("neurodaily.security.socket.getaddrinfo", side_effect=dns),
+              patch.dict(os.environ, {"NEURODAILY_AI_PRIVATE_HOSTS": "", "NEURODAILY_ALLOW_PRIVATE_SOURCES": "1"}),
+              patch.object(httpx.HTTPTransport, "handle_request", return_value=httpx.Response(200)) as connect):
+            dns.address = "127.0.0.1"
+            with self.assertRaises(httpx.RequestError):
+                ai_summary._AI_CLIENT.post("https://models.example.test/v1")
+            connect.assert_not_called()
+            dns.address = "93.184.216.34"
+            ai_summary._AI_CLIENT.post("https://models.example.test/v1")
+            outbound = connect.call_args.args[0]
+            self.assertEqual(outbound.url.host, dns.address)
+            self.assertEqual(outbound.extensions["sni_hostname"], "models.example.test")
+
+    def test_local_ai_and_private_smtp_require_explicit_operator_allowlist(self):
+        from neurodaily import ai_summary, mailer
+
+        addresses = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 443))]
+        with (patch("neurodaily.security.socket.getaddrinfo", return_value=addresses),
+              patch.dict(os.environ, {"NEURODAILY_AI_PRIVATE_HOSTS": "localhost",
+                                      "NEURODAILY_SMTP_PRIVATE_HOSTS": ""}),
+              patch.object(httpx.HTTPTransport, "handle_request", return_value=httpx.Response(200)) as model,
+              patch.object(mailer.smtplib.SMTP, "_get_socket") as smtp):
+            self.assertEqual(ai_summary._AI_CLIENT.post("http://localhost:4301/v1").status_code, 200)
+            self.assertEqual(model.call_args.args[0].url.host, "127.0.0.1")
+            relay = mailer._SMTP()
+            with self.assertRaises(mailer._SMTPDestinationError):
+                relay._get_socket("smtp.example.test", 587, 8)
+            smtp.assert_not_called()
+            with patch.dict(os.environ, {"NEURODAILY_SMTP_PRIVATE_HOSTS": "smtp.example.test"}):
+                relay._get_socket("smtp.example.test", 587, 8)
+            smtp.assert_called_once_with("127.0.0.1", 587, 8)
+
+    def test_proxy_fake_ip_is_scoped_to_known_tls_service_hosts(self):
+        from neurodaily import ai_summary, mailer
+
+        address = "198.18.0.42"
+        answers = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (address, 443))]
+        with (patch("neurodaily.security.socket.getaddrinfo", return_value=answers),
+              patch.dict(os.environ, {"NEURODAILY_ALLOW_FAKE_IP": "1", "NEURODAILY_AI_PRIVATE_HOSTS": "",
+                                      "NEURODAILY_SMTP_PRIVATE_HOSTS": ""}),
+              patch.object(httpx.HTTPTransport, "handle_request", return_value=httpx.Response(200)) as model,
+              patch.object(mailer.smtplib.SMTP, "_get_socket") as smtp):
+            with self.assertRaises(httpx.RequestError):
+                ai_summary._AI_CLIENT.post("https://custom-service.example.test/v1")
+            with self.assertRaises(mailer._SMTPDestinationError):
+                mailer._SMTP()._get_socket("custom-service.example.test", 587, 8)
+            ai_summary._AI_CLIENT.post("https://api.deepseek.com/v1")
+            request = model.call_args.args[0]
+            self.assertEqual((request.url.host, request.extensions["sni_hostname"]), (address, "api.deepseek.com"))
+            mailer._SMTP()._get_socket("smtp.qq.com", 587, 8)
+            smtp.assert_called_once_with(address, 587, 8)
+            with patch.dict(os.environ, {"NEURODAILY_ALLOW_FAKE_IP": "0"}), self.assertRaises(httpx.RequestError):
+                ai_summary._AI_CLIENT.post("https://api.deepseek.com/v1")
 
     def test_webhook_checks_dns_at_delivery_despite_local_source_override(self):
         from neurodaily import webhooks

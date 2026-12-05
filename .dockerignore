@@ -10,5 +10,6 @@ config/ai_summary.json
 config/webhooks.json
 config/config.json
 config/ui.json
+**/.settings-*.json
 .env
 .env.*

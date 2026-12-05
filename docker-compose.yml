@@ -3,6 +3,11 @@ services:
     build: .
     ports:
       - "127.0.0.1:8031:8031"
+    environment:
+      NEURODAILY_WEB_PASSWORD: "${NEURODAILY_WEB_PASSWORD:?Set a long NeuroDaily web password}"
+      NEURODAILY_WEB_ORIGIN: "${NEURODAILY_WEB_ORIGIN:-}"
+      NEURODAILY_AI_PRIVATE_HOSTS: "${NEURODAILY_AI_PRIVATE_HOSTS:-}"
+      NEURODAILY_SMTP_PRIVATE_HOSTS: "${NEURODAILY_SMTP_PRIVATE_HOSTS:-}"
     volumes:
       - ./config:/app/neurodaily/config
       - ./output:/app/neurodaily/output

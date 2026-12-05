@@ -21,7 +21,7 @@ from email.mime.text import MIMEText
 from email.utils import formataddr, formatdate
 from html.parser import HTMLParser
 
-from .security import external_url
+from .security import external_url, read_private_text, service_addresses
 
 ROOT = os.environ.get("NEURODAILY_HOME") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CFG_PATH = os.path.join(ROOT, "config", "email.json")
@@ -148,8 +148,7 @@ DEFAULT_CFG = {
 def load_cfg() -> dict:
     cfg = dict(DEFAULT_CFG)
     try:
-        with open(CFG_PATH, encoding="utf-8") as f:
-            cfg.update(json.load(f))
+        cfg.update(json.loads(read_private_text(CFG_PATH)))
     except Exception:
         pass
     return cfg
@@ -162,8 +161,7 @@ def _password(cfg: dict) -> str:
     if pw:
         return pw
     try:
-        with open(os.path.expanduser(cfg.get("password_file", "")), encoding="utf-8") as f:
-            return f.read().strip()
+        return read_private_text(os.path.expanduser(cfg.get("password_file", ""))).strip()
     except Exception:
         return ""
 
@@ -509,14 +507,45 @@ def _build_message(cfg: dict, subject: str, html: str, text: str,
     return msg
 
 
+class _SMTPDestinationError(OSError):
+    pass
+
+
+_SMTP_FAKE_IP_HOSTS = frozenset({"smtp.qq.com", "smtp.163.com", "smtp.gmail.com", "smtp.sjtu.edu.cn",
+                               "smtp.office365.com", "smtp-mail.outlook.com"})
+
+
+class _PinnedSMTPConnection:
+    def _get_socket(self, host, port, timeout):
+        try:
+            addresses = service_addresses(host, port, "NEURODAILY_SMTP_PRIVATE_HOSTS",
+                                         fake_ip_hosts=_SMTP_FAKE_IP_HOSTS)
+        except ValueError as exc:
+            raise _SMTPDestinationError("SMTP destination blocked or unresolved") from exc
+        for index, address in enumerate(addresses):
+            try:
+                return super()._get_socket(address, port, timeout)
+            except OSError:
+                if index == len(addresses) - 1:
+                    raise
+
+
+class _SMTP(_PinnedSMTPConnection, smtplib.SMTP):
+    pass
+
+
+class _SMTP_SSL(_PinnedSMTPConnection, smtplib.SMTP_SSL):
+    pass
+
+
 @contextmanager
 def _smtp_connection(cfg: dict, timeout: int):
     host, port = cfg["smtp_host"], int(cfg["smtp_port"])
     context = ssl.create_default_context()
     if cfg.get("use_ssl"):
-        server = smtplib.SMTP_SSL(host, port, timeout=timeout, context=context)
+        server = _SMTP_SSL(host, port, timeout=timeout, context=context)
     else:
-        server = smtplib.SMTP(host, port, timeout=timeout)
+        server = _SMTP(host, port, timeout=timeout)
     try:
         if not cfg.get("use_ssl"):
             server.starttls(context=context)
@@ -556,6 +585,8 @@ def test_connection(draft: dict) -> dict:
         message = "服务器拒绝登录，请核对账号和 SMTP 授权码。"
     except ssl.SSLError:
         message = "TLS 握手或证书校验失败，请核对端口和加密方式。"
+    except _SMTPDestinationError:
+        message = "SMTP 地址无法解析或指向受限制的网络。"
     except smtplib.SMTPNotSupportedError:
         message = "服务器不支持所选的加密或登录方式。"
     except socket.gaierror:

@@ -64,6 +64,19 @@ def _enrich_report(result, timings):
 
 
 def cmd_run(args) -> int:
+    if getattr(args, "demo", False):
+        return _run_once(args, demo=True)
+    from .task_runs import acquire
+
+    guard = acquire()
+    if guard is None:
+        print("[neurodaily] a search is already running in this workspace", file=sys.stderr)
+        return 1
+    with guard:
+        return _run_once(args, demo=False)
+
+
+def _run_once(args, *, demo: bool) -> int:
     from datetime import datetime
 
     from . import history
@@ -74,7 +87,7 @@ def cmd_run(args) -> int:
     print(f"[neurodaily] loading config: profile={cfg.profile}")
     if getattr(args, "lang", None):
         cfg.scheduled.setdefault("on_this_day", {})["lang"] = args.lang
-    if not getattr(args, "demo", False) and os.environ.get("NEURODAILY_NO_METRICS") != "1":
+    if not demo and os.environ.get("NEURODAILY_NO_METRICS") != "1":
         try:
             from .journal_metrics import ensure_fresh
             _mr = _measure_stage(timings, "metrics", ensure_fresh, [j.name for j in cfg.journals])
@@ -82,7 +95,7 @@ def cmd_run(args) -> int:
                 print(f"[neurodaily] journal metrics refreshed: {_mr}")
         except Exception as e:
             print(f"[neurodaily] ! metrics skipped: {e}")
-    if getattr(args, "demo", False):
+    if demo:
         from .demo import build_result
         print("[neurodaily] demo mode: offline sample data (no network)")
         result = build_result(cfg)
@@ -91,31 +104,54 @@ def cmd_run(args) -> int:
         if _mode == "auto":
             _mode = os.environ.get("NEURODAILY_MODE", "manual")
         result = _measure_stage(timings, "search", run, cfg, check_duplicate=True, record=True,
-                                force=not args.dedupe, mode=_mode)
+                                force=not args.dedupe, mode=_mode, published_duplicate=True)
         if result.skipped:
             print(f"[neurodaily] ⏭ skipped (duplicate) — no report overwritten. Reason: {result.skipped_reason}")
-            print("    use --force to re-run, or --dedupe to honor same-day de-dup")
+            print("    omit --dedupe to run the search again")
             return 0
+        if failure := result.search_failure():
+            if result.history_id:
+                history.save_stage_seconds(result.history_id, timings)
+            print(f"[neurodaily] {failure}", file=sys.stderr)
+            for error in result.errors:
+                print(f"    - {error}", file=sys.stderr)
+            return 1
 
     fmt = cfg.output.get("filename_format") or "neurodaily_%Y-%m-%d.html"
     default_name = datetime.now().strftime(fmt)
+    if demo:
+        folder, name = os.path.split(default_name)
+        default_name = os.path.join(folder, f"neurodaily_demo_{name.removeprefix('neurodaily_')}")
     outdir = cfg.output_dir()
     out_path = args.output or os.path.join(outdir, default_name)
-    if getattr(args, "demo", False):
+    if demo:
         path = save_report(result, out_path)
     else:
-        if _mode == "daily":
-            _measure_stage(timings, "first_report", save_report, result, out_path, interim=True)
-            if result.history_id:
-                history.save_stage_seconds(result.history_id, timings)
-            print(f"[neurodaily] first report ready → {out_path}", flush=True)
-            result.report_revision += 1
+        from .delivery import _read_queue
+
+        if os.path.exists(out_path) and (not args.output or any(
+            Path(entry["report_path"]).resolve() == Path(out_path).resolve() for entry in _read_queue()
+        )):
+            stem, suffix = os.path.splitext(out_path)
+            out_path = f"{stem}-{result.history_id}{suffix}"
+        published = False
         try:
+            if _mode == "daily":
+                _measure_stage(timings, "first_report", save_report, result, out_path, interim=True)
+                if result.history_id:
+                    history.save_stage_seconds(result.history_id, timings)
+                print(f"[neurodaily] first report ready → {out_path}", flush=True)
+                result.report_revision += 1
             _enrich_report(result, timings)
-            path = _measure_stage(timings, "final_report", save_report, result, out_path)
+            path = _measure_stage(timings, "final_report", save_report, result, out_path, pending_delivery=True)
+            published = True
+        except OSError as error:
+            print(f"[neurodaily] could not write the report: {error}", file=sys.stderr)
+            return 1
         finally:
             if result.history_id:
-                history.end_report_enrichment(result.history_id)
+                if not published:
+                    history.end_report_enrichment(result.history_id, failed=True)
                 history.save_stage_seconds(result.history_id, timings)
         _measure_stage(timings, "index", index_saved_report, result)
     print(f"[neurodaily] ✓ wrote {len(result.items)} items → {path}")
@@ -126,25 +162,37 @@ def cmd_run(args) -> int:
         print("[neurodaily] ! source errors:")
         for e in result.errors:
             print(f"    - {e}")
-    if not getattr(args, "demo", False):
+    if not demo:
+        prepared_delivery = False
         try:
             from .delivery import deliver_report
-            outcomes = _measure_stage(timings, "delivery", deliver_report, result, path)
+            from .task_runs import save_cli_result
+
+            if result.history_id:
+                save_cli_result(result)
+            task_id = str(result.history_id) if result.history_id else None
+            outcomes = _measure_stage(timings, "delivery", deliver_report, result, path, task_id=task_id)
+            prepared_delivery = True
             if outcomes:
                 print(f"[neurodaily] delivery: {outcomes}")
         except Exception as e:
-            print(f"[neurodaily] ! delivery failed: {e}")
-        if result.history_id:
-            history.save_stage_seconds(result.history_id, timings)
+            print(f"[neurodaily] ! delivery failed: {e}", file=sys.stderr)
+        finally:
+            if result.history_id:
+                history.end_report_enrichment(result.history_id, failed=not prepared_delivery,
+                                              error="Could not prepare or send the report delivery.")
+                history.save_stage_seconds(result.history_id, timings)
+        if not prepared_delivery:
+            return 1
         print("[neurodaily] stage seconds: " + json.dumps(timings, sort_keys=True))
-    try:
-        from .onthisday import should_notify as _should_notify, is_enabled as _otd_enabled, day_label
-        from .notify import notify_on_this_day
-        if _otd_enabled(cfg) and _should_notify(cfg) and result.on_this_day:
-            evs = result.on_this_day
-            notify_on_this_day(evs, day_label(evs))
-    except Exception:
-        pass
+        try:
+            from .onthisday import should_notify, is_enabled, day_label
+            from .notify import notify_on_this_day
+            if is_enabled(cfg) and should_notify(cfg) and result.on_this_day:
+                evs = result.on_this_day
+                notify_on_this_day(evs, day_label(evs))
+        except Exception:
+            pass
     if cfg.output.get("open_on_finish", True) and args.no_open is False:
         try:
             subprocess.run(["open", path], check=False)
@@ -181,22 +229,59 @@ def cmd_serve(args) -> int:
 
 
 def _run_serve(args, config_path: Path, listeners) -> int:
+    from urllib.parse import urlsplit
+
     import uvicorn
+    from .web_security import LOCAL_HOSTS
     from .webapp import create_app
+
+    host = getattr(args, "host", "127.0.0.1")
+    password = os.environ.get("NEURODAILY_WEB_PASSWORD", "")
+    if (host not in LOCAL_HOSTS or password) and (
+        not 24 <= len(password) <= 128 or not all(33 <= ord(char) <= 126 for char in password)
+    ):
+        print("[neurodaily] set NEURODAILY_WEB_PASSWORD to 24–128 printable ASCII characters "
+              "to protect this listener", file=sys.stderr)
+        return 1
+    public_origin = os.environ.get("NEURODAILY_WEB_ORIGIN", "").strip().lower() or None
+    allowed_hosts = LOCAL_HOSTS | {host}
+    if public_origin:
+        try:
+            origin = urlsplit(public_origin)
+            _ = origin.port
+            if (not password or origin.scheme != "https" or not origin.hostname
+                    or origin.username is not None or origin.path or origin.query or origin.fragment):
+                raise ValueError
+        except ValueError:
+            print("[neurodaily] NEURODAILY_WEB_ORIGIN must be an HTTPS origin with password protection",
+                  file=sys.stderr)
+            return 1
+        allowed_hosts |= {origin.hostname}
+    tls = {name: getattr(args, name, None) for name in ("ssl_certfile", "ssl_keyfile")}
+    if bool(tls["ssl_certfile"]) != bool(tls["ssl_keyfile"]):
+        print("[neurodaily] provide both --ssl-certfile and --ssl-keyfile", file=sys.stderr)
+        return 1
+    if (host not in LOCAL_HOSTS and not tls["ssl_certfile"] and not public_origin
+            and os.environ.get("NEURODAILY_WEB_LOCAL_PROXY") != "1"):
+        print("[neurodaily] use HTTPS or configure an HTTPS reverse proxy for a non-loopback listener",
+              file=sys.stderr)
+        return 1
+
     if getattr(args, "demo", False):
         os.environ["NEURODAILY_DEMO"] = "1"
-    app = create_app(str(config_path))
-    host = getattr(args, "host", "127.0.0.1")
+    app = create_app(str(config_path), web_password=password, allowed_hosts=allowed_hosts, public_origin=public_origin)
     base_host = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
     if ":" in base_host:
         base_host = f"[{base_host}]"
     port = listeners[0].getsockname()[1]
-    app.state.base_url = f"http://{base_host}:{port}"
+    scheme = "https" if tls["ssl_certfile"] else "http"
+    app.state.base_url = public_origin or f"{scheme}://{base_host}:{port}"
     print(f"[neurodaily] web app → {app.state.base_url}", flush=True)
     if getattr(args, "open", False):
         import threading, webbrowser
         threading.Timer(2.0, lambda: webbrowser.open(f"{app.state.base_url}/settings")).start()
-    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="info"))
+    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="info",
+                                          proxy_headers=False, **tls))
     server.run(sockets=listeners)
     return 0 if server.started else 1
 
@@ -221,17 +306,17 @@ def _run_web(args, config_path: Path, listeners) -> int:
     import webbrowser
 
     from starlette.background import BackgroundTask
-    from starlette.middleware.trustedhost import TrustedHostMiddleware
     from starlette.responses import JSONResponse
     import uvicorn
 
+    from .web_security import LOCAL_HOSTS
     from .webapp import create_app
     from .workspace_service import SERVICE_HEADER, register_workspace
 
     host = "127.0.0.1"
     base_url = f"http://{host}:{args.port}"
     workspace_url = f"{base_url}/desktop"
-    app = create_app(str(config_path), desktop=True, open_report_browser=False)
+    app = create_app(str(config_path), desktop=True, open_report_browser=False, allowed_hosts=LOCAL_HOSTS)
 
     @app.middleware("http")
     async def local_origin(request, call_next):
@@ -241,15 +326,8 @@ def _run_web(args, config_path: Path, listeners) -> int:
             (credential or "").encode(), workspace.token.encode()
         ):
             return JSONResponse({"error": "This request does not match the running workspace."}, status_code=403)
-        origin = request.headers.get("origin")
-        if origin is not None and request.method not in {"GET", "HEAD", "OPTIONS"}:
-            expected = "http://" + request.headers.get("host", "").lower()
-            if origin != expected:
-                return JSONResponse({"error": "Only same-origin browser requests can change the workspace."},
-                                    status_code=403)
         return await call_next(request)
 
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=[host, "localhost"])
     app.state.base_url = base_url
 
     @app.get("/api/service/identity")
@@ -370,80 +448,93 @@ def cmd_config(args) -> int:
 # ---------------------------------------------------------------------------
 # launchd
 # ---------------------------------------------------------------------------
-def _plist_content(cfg: Config, script_path: str) -> str:
-    outfile = os.path.join(cfg.output_dir(), "launchd_stdout.log")
-    errfile = os.path.join(cfg.output_dir(), "launchd_stderr.log")
+def _launchd_labels(cfg: Config) -> tuple[str, str]:
+    from .security import validate_label
+
+    label = validate_label(cfg.scheduled.get("launchd", {}).get("label", "com.neurodaily.daily"))
+    return label, validate_label(f"{label}.mail")
+
+
+def _plist_content(cfg: Config, script_path: str, config_path: str | None = None, *, queue: bool = False) -> str:
+    import plistlib
+
+    search_label, mail_label = _launchd_labels(cfg)
+    cmd = [sys.executable, "-m", "neurodaily"]
+    if config_path:
+        cmd.extend(["--config", str(Path(config_path).expanduser().resolve())])
+    cmd.extend(["mail", "--flush-queue"] if queue else ["run", "--mode", "daily", "--dedupe"])
+    stem = "launchd_mail" if queue else "launchd"
+    document = {
+        "Label": mail_label if queue else search_label,
+        "ProgramArguments": cmd,
+        "WorkingDirectory": script_path,
+        "StandardOutPath": os.path.join(cfg.output_dir(), f"{stem}_stdout.log"),
+        "StandardErrorPath": os.path.join(cfg.output_dir(), f"{stem}_stderr.log"),
+        "RunAtLoad": queue,
+    }
+    if home := os.environ.get("NEURODAILY_HOME"):
+        document["EnvironmentVariables"] = {"NEURODAILY_HOME": str(Path(home).expanduser().resolve())}
+    if queue:
+        document["StartInterval"] = 60
+    else:
+        document["StartCalendarInterval"] = {"Hour": int(cfg.scheduled.get("hour", 8)),
+                                             "Minute": int(cfg.scheduled.get("minute", 0))}
+    return plistlib.dumps(document).decode("utf-8")
+
+
+def _launchd_destination(label: str) -> Path:
+    return Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
+
+
+def _install_launchd(cfg: Config, config_path: str | None) -> None:
+    from tempfile import NamedTemporaryFile
+
+    search_label, mail_label = _launchd_labels(cfg)
     os.makedirs(cfg.output_dir(), exist_ok=True)
-    sched = cfg.scheduled.get("launchd", {})
-    label = sched.get("label", "com.neurodaily.daily")
-    hour = int(cfg.scheduled.get("hour", 8))
-    minute = int(cfg.scheduled.get("minute", 0))
-    # Use the CURRENT interpreter (the venv python that invoked this command),
-    # not a hardcoded /usr/bin/python3 which won't have neurodaily + deps.
-    python = sys.executable
-    cmd = [python, "-m", "neurodaily", "run", "--mode", "daily"]
-    args_xml = "".join(f"<string>{_esc(a)}</string>" for a in cmd)
-    return f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key><string>{_esc(label)}</string>
-    <key>ProgramArguments</key>
-    <array>{args_xml}</array>
-    <key>StartCalendarInterval</key>
-    <dict>
-        <key>Hour</key><integer>{hour}</integer>
-        <key>Minute</key><integer>{minute}</integer>
-    </dict>
-    <key>WorkingDirectory</key><string>{_esc(script_path)}</string>
-    <key>StandardOutPath</key><string>{_esc(outfile)}</string>
-    <key>StandardErrorPath</key><string>{_esc(errfile)}</string>
-    <key>RunAtLoad</key><false/>
-</dict>
-</plist>
-"""
+    for label, queue in ((mail_label, True), (search_label, False)):
+        dest = _launchd_destination(label)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        content = _plist_content(cfg, ROOT, config_path, queue=queue)
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=dest.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(content)
+        try:
+            if dest.is_file():
+                subprocess.run(["launchctl", "unload", str(dest)], check=False)
+            temporary.replace(dest)
+            subprocess.run(["launchctl", "load", "-w", str(dest)], check=True)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
-def _esc(s: str) -> str:
-    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+def _uninstall_launchd(cfg: Config) -> None:
+    for label in _launchd_labels(cfg):
+        dest = _launchd_destination(label)
+        if dest.is_file():
+            subprocess.run(["launchctl", "unload", str(dest)], check=False)
+            dest.unlink()
 
 
 def cmd_launchd(args) -> int:
     cfg = Config.load(args.config)
-    pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    plist_path = os.path.join(pkg_root, "scripts", "com.neurodaily.daily.plist")
-    sched = cfg.scheduled.get("launchd", {})
-    label = sched.get("label", "com.neurodaily.daily")
-    content = _plist_content(cfg, pkg_root)
-
-    if args.launchd_action == "install":
-        os.makedirs(os.path.dirname(plist_path), exist_ok=True)
-        with open(plist_path, "w", encoding="utf-8") as f:
-            f.write(content)
-        dest = os.path.expanduser(f"~/Library/LaunchAgents/{label}.plist")
-        subprocess.run(["cp", plist_path, dest], check=False)
+    try:
+        label, mail_label = _launchd_labels(cfg)
+        action = args.launchd_action
         if args.dry_run:
-            print(f"[neurodaily] DRY RUN. plist would install to {dest}")
-            print(content)
-            return 0
-        subprocess.run(["launchctl", "unload", dest], check=False)
-        r = subprocess.run(["launchctl", "load", "-w", dest], check=False)
-        if r.returncode != 0:
-            print(f"[neurodaily] ! launchctl load returned {r.returncode}")
-        print(f"[neurodaily] ✓ installed LaunchAgent {label} at {dest}")
-        print(f"    runs daily at {int(cfg.scheduled.get('hour', 8)):02d}:{int(cfg.scheduled.get('minute', 0)):02d}")
-        print("    verify with:  launchctl list | grep neurodaily")
-        return 0
-    if args.launchd_action == "uninstall":
-        dest = os.path.expanduser(f"~/Library/LaunchAgents/{label}.plist")
-        subprocess.run(["launchctl", "unload", dest], check=False)
-        if os.path.exists(dest):
-            os.remove(dest)
-        print(f"[neurodaily] ✓ removed LaunchAgent {label}")
-        return 0
-    if args.launchd_action == "show":
-        print(content)
-        return 0
+            print(f"[neurodaily] DRY RUN. {action} — {label}, {mail_label}")
+            if action != "uninstall":
+                print(_plist_content(cfg, ROOT, args.config, queue=getattr(args, "queue", False)))
+        elif action == "show":
+            print(_plist_content(cfg, ROOT, args.config, queue=args.queue))
+        elif action == "install":
+            _install_launchd(cfg, args.config)
+            print(f"[neurodaily] ✓ installed LaunchAgents {label} and {mail_label}")
+        else:
+            _uninstall_launchd(cfg)
+            print(f"[neurodaily] ✓ removed LaunchAgents {label} and {mail_label}")
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        print(f"[neurodaily] {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -465,6 +556,15 @@ def cmd_deepen(args) -> int:
 
 
 def cmd_mail(args) -> int:
+    if args.flush_queue:
+        from .delivery import run_email_queue
+
+        if not Config.load(args.config).scheduled.get("paused"):
+            outcomes = run_email_queue()
+            print(f"[neurodaily] processed {len(outcomes)} queued email deliveries")
+            return int("failed" in outcomes.values())
+        return 0
+
     from . import mail_tui
     if args.tui or args.list_recipients or args.add or args.remove:
         argv = []
@@ -493,7 +593,6 @@ def cmd_mail(args) -> int:
         send_test()
         print("[neurodaily] 📧 test email sent")
         return 0
-    from .config import Config
     from .digest import run as run_digest
     cfg = Config.load(args.config)
     print("[neurodaily] running digest to build the email ...")
@@ -854,19 +953,37 @@ def _service_start(port: int, config_path: str) -> int:
     with log_path.open("ab") as log:
         process = subprocess.Popen(command, cwd=str(ROOT), stdout=log, stderr=subprocess.STDOUT,
                                    start_new_session=True)
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            print(f"[neurodaily] service exited during startup; see {log_path}")
-            return 1
-        workspace = active_workspace(port)
-        if workspace and workspace.pid == process.pid and workspace.config == config_path:
-            print(f"[neurodaily] service started at {_service_url(port)} (pid {process.pid})")
-            print(f"[neurodaily] log: {log_path}")
-            return 0
-        time.sleep(0.3)
-    print(f"[neurodaily] service did not become ready; see {log_path}")
-    return 1
+    ready = False
+    try:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                print(f"[neurodaily] service exited during startup; see {log_path}")
+                return 1
+            workspace = active_workspace(port)
+            if workspace and workspace.pid == process.pid and workspace.config == config_path:
+                ready = True
+                print(f"[neurodaily] service started at {_service_url(port)} (pid {process.pid})")
+                print(f"[neurodaily] log: {log_path}")
+                return 0
+            time.sleep(0.3)
+        print(f"[neurodaily] service did not become ready; see {log_path}")
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        if not ready and process.poll() is None:
+            try:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+            except ProcessLookupError:
+                process.wait()
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                print(f"[neurodaily] could not stop startup process {process.pid}: {exc}", file=sys.stderr)
 
 
 def cmd_service(args) -> int:
@@ -960,6 +1077,8 @@ def build_parser() -> argparse.ArgumentParser:
     serve_p = sub.add_parser("serve", help="start the web app")
     serve_p.add_argument("--port", type=int, default=8031)
     serve_p.add_argument("--host", default="127.0.0.1")
+    serve_p.add_argument("--ssl-certfile", help="PEM certificate for HTTPS")
+    serve_p.add_argument("--ssl-keyfile", help="PEM private key for HTTPS")
     serve_p.add_argument("--demo", action="store_true", help="dashboard uses offline demo data")
     serve_p.add_argument("--open", action="store_true", help="open the settings page in a browser")
     serve_p.add_argument("--config", default=argparse.SUPPRESS,
@@ -990,7 +1109,7 @@ def build_parser() -> argparse.ArgumentParser:
     ld_sub = ld_p.add_subparsers(dest="launchd_action", required=True)
     ld_sub.add_parser("install")
     ld_sub.add_parser("uninstall")
-    ld_sub.add_parser("show")
+    ld_sub.add_parser("show").add_argument("--queue", action="store_true", help="show the email queue LaunchAgent")
     ld_p.add_argument("--dry-run", action="store_true")
     ld_p.set_defaults(func=cmd_launchd)
 
@@ -1067,6 +1186,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     mail_p = sub.add_parser("mail", help="send / preview today's digest as email")
     mail_p.add_argument("--test", action="store_true", help="send a tiny test email")
+    mail_p.add_argument("--flush-queue", action="store_true", help="send queued email that is due")
     mail_p.add_argument("--preview", metavar="PATH", help="write the email HTML to PATH")
     mail_p.add_argument("--send", action="store_true", help="send today's digest")
     mail_p.add_argument("--send-latest", dest="send_latest", action="store_true",
@@ -1121,7 +1241,7 @@ def main(argv: list[str] | None = None) -> int:
         args.config = profile_path(profile)
         if not os.path.isfile(args.config):
             parser.error(f"profile not found: {profile}")
-    if args.config and args.cmd in {"run", "demo", "history", "mcp", "mail", "export"}:
+    if args.config and args.cmd in {"run", "demo", "history", "mcp", "mail", "export", "launchd"}:
         from .workspace_state import workspace_state
 
         args.config = str(Path(args.config).expanduser().resolve())

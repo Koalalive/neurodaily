@@ -15,6 +15,11 @@ docker info >/dev/null 2>&1 || { echo "FAIL: docker daemon not running"; exit 1;
 
 - 端口默认 `8031`（可用 `PORT` 覆盖）
 - 容器名默认 `neurodaily`（可用 `NAME` 覆盖）
+- 首次部署先在终端设置 `NEURODAILY_WEB_PASSWORD`，浏览器登录账号为 `neurodaily`。重建容器时复用已保存的密码。
+
+```bash
+export NEURODAILY_WEB_PASSWORD="$(openssl rand -hex 24)"
+```
 
 ## 1. 一键（推荐）
 
@@ -52,21 +57,14 @@ docker build -t neurodaily:local .
 # 运行（挂载配置与输出）
 docker run -d --name neurodaily \
   -p 127.0.0.1:8031:8031 \
+  -e NEURODAILY_WEB_PASSWORD \
   -v "$PWD/config:/app/neurodaily/config" \
   -v "$PWD/output:/app/neurodaily/output" \
   --restart unless-stopped \
   neurodaily:local
 
-# 健康检查（最多 30s）
-for i in $(seq 1 30); do
-  curl -fsS http://127.0.0.1:8031/api/status >/dev/null && break
-  sleep 1
-done
-
-# 验收
-for p in / /api/status /api/config /settings; do
-  printf "%s " "$p"; curl -s -o /dev/null -w "%{http_code}\n" "http://127.0.0.1:8031$p"
-done
+# 验收（使用当前终端中的部署密码）
+bash scripts/docker_deploy.sh verify
 ```
 
 ## 3. 验收标准（Agent 自检）
@@ -85,7 +83,7 @@ done
 ```bash
 DEMO=1 bash scripts/docker_deploy.sh up
 # 或
-docker run --rm -p 127.0.0.1:8031:8031 -e NEURODAILY_DEMO=1 neurodaily:local
+docker run --rm -p 127.0.0.1:8031:8031 -e NEURODAILY_WEB_PASSWORD -e NEURODAILY_DEMO=1 neurodaily:local
 ```
 
 ## 5. 推送 Docker Hub
@@ -153,4 +151,7 @@ bash scripts/docker_deploy.sh run
 
 - 不要把 API key/SMTP 密码写进镜像或 `Dockerfile`
 - 凭据用环境变量或挂载的 600 权限文件
-- 容器内服务监听 `0.0.0.0:8031`，由 `-p 127.0.0.1:8031:8031` 可限制为仅本机
+- 容器内监听 `0.0.0.0:8031`。宿主机保留 `-p 127.0.0.1:8031:8031`，从浏览器打开本机地址后登录。
+- 需要远程访问时，由 HTTPS 反向代理转发到本机端口，保留原始 Host，并把 `NEURODAILY_WEB_ORIGIN` 设为浏览器访问的 HTTPS 源，例如 `https://research.example.org`。
+- 虚拟私网里的模型和 SMTP 必须由服务操作者分别通过 `NEURODAILY_AI_PRIVATE_HOSTS` 和 `NEURODAILY_SMTP_PRIVATE_HOSTS` 授权。两个变量都使用逗号分隔的精确主机名。明文模型 HTTP 只允许回环连接。
+- 模型请求直连通过校验的目标地址。部分常用官方 AI 和 SMTP 域名允许系统代理的 Fake-IP，连接仍会校验原域名的 TLS 证书。设置 `NEURODAILY_ALLOW_FAKE_IP=0` 可关闭这项兼容。

@@ -24,7 +24,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from html import escape, unescape
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from threading import Event, Lock, Thread
 
 from fastapi import FastAPI, BackgroundTasks, Query, Request
@@ -95,10 +94,13 @@ def _config_conflict() -> JSONResponse:
 
 
 def create_app(config_path: str | None = None, *, desktop: bool = False,
-               open_report_browser: bool = True) -> FastAPI:
+               open_report_browser: bool = True, web_password: str | None = None,
+               allowed_hosts: set[str] | frozenset[str] | None = None,
+               public_origin: str | None = None) -> FastAPI:
     from .optimization import Optimizer
     from .optimization_api import router as optimization_router, worker as optimization_worker
     from .report_feedback import router as feedback_router
+    from .web_security import RequestPolicy
 
     optimizer = Optimizer(config_path)
 
@@ -126,6 +128,7 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
             await run_in_threadpool(email_worker.join, 1)
 
     app = FastAPI(title="NeuroDaily", version=__version__, lifespan=lifespan)
+    app.add_middleware(RequestPolicy, password=web_password, allowed_hosts=allowed_hosts, public_origin=public_origin)
     app.include_router(optimization_router(optimizer))
     app.include_router(feedback_router(optimizer))
     assets = Path(__file__).resolve().parent / "static" / "optimization"
@@ -133,23 +136,6 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
     app.mount("/static/report", StaticFiles(directory=assets.parent / "report", check_dir=False), name="report_assets")
     app.state.last_run = None
     app.state.search_attempt = None
-
-    @app.middleware("http")
-    async def origin_guard(request: Request, call_next):
-        # State-changing APIs are same-origin only. This blocks a malicious
-        # web page from posting to localhost while the app is open.
-        if request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}:
-            origin = request.headers.get("origin")
-            site = request.headers.get("sec-fetch-site")
-            if site and site not in {"same-origin", "none"}:
-                return JSONResponse({"error": "cross-site request blocked"}, status_code=403)
-            if origin:
-                from urllib.parse import urlsplit as _urlsplit
-                origin_host = _urlsplit(origin).hostname or ""
-                allowed = {request.url.hostname or "", "127.0.0.1", "localhost", "tauri.localhost"}
-                if origin_host not in allowed:
-                    return JSONResponse({"error": "cross-site request blocked"}, status_code=403)
-        return await call_next(request)
 
     search_lock = Lock()
     preferences = (Path(config_path).parent if config_path else Path(DEFAULT_DIRS["config"])) / "ui.json"
@@ -175,21 +161,25 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
         html, headers = protect_report(html, language, feedback=feedback)
         return HTMLResponse(html, headers=headers)
 
-    def _report(path, ui, *, settings_link=False, full=False):
+    def _report(path, ui, *, settings_link=False, full=False, expected_run_id=None):
         from .render import refresh_saved_research_map
-        from .report_feedback import attach_controls
+        from .report_feedback import attach_controls, report_run_id
         from .report_pages import read_report
 
         path = Path(path)
         cfg = _cfg()
         report_language = cfg.output.get("report_language") or "zh"
-        if full:
-            html = path.read_text(encoding="utf-8", errors="replace")
-            html, feedback = attach_controls(html, path, cfg.profile)
-        else:
-            saved = read_report(path)
-            html, feedback = attach_controls(saved.html, path, cfg.profile,
-                                             compact=lambda run_id: saved.initial(run_id, report_language))
+        try:
+            saved = None if full else read_report(path)
+            html = saved.html if saved is not None else path.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            return HTMLResponse("<h3>日报未生成或已清理。</h3>", status_code=404)
+        if expected_run_id is not None:
+            actual_run_id = report_run_id(html)
+            if actual_run_id is not None and actual_run_id != expected_run_id:
+                return HTMLResponse("<h3>这份日报文件已被其他任务替换。</h3>", status_code=404)
+        compact = (lambda run_id: saved.initial(run_id, report_language)) if saved is not None else None
+        html, feedback = attach_controls(html, path, cfg.profile, compact=compact)
         if ui:
             if 'name="nd-report-date"' not in html:
                 date = _saved_report_date(path, html)
@@ -213,18 +203,12 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
 
     @app.post("/api/ui/preferences")
     def api_ui_preferences_save(payload: dict):
+        from .app_settings import _write
+
         language = payload.get("language")
         if language not in UI_LANGUAGES:
             return JSONResponse({"error": "Unsupported UI language"}, status_code=400)
-        preferences.parent.mkdir(parents=True, exist_ok=True)
-        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=preferences.parent, delete=False) as f:
-            temp_path = Path(f.name)
-            try:
-                json.dump({"language": language}, f)
-                f.close()
-                temp_path.replace(preferences)
-            finally:
-                temp_path.unlink(missing_ok=True)
+        _write(str(preferences), {"language": language})
         return {"language": language}
 
     @app.get("/desktop", response_class=HTMLResponse)
@@ -291,8 +275,9 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
                 task_runs.recover()
                 if scheduled_for is not None:
                     previous = hist.desktop_schedule_result(cfg.profile, scheduled_for)
-                    if previous and (previous["status"] in {"completed", "cancelled"} or datetime.now() <
-                                     datetime.fromisoformat(previous["finished_at"]) + RETRY_DELAY):
+                    if previous and (previous["status"] in {"completed", "cancelled"} or
+                                     (resume_id is None and datetime.now() <
+                                      datetime.fromisoformat(previous["finished_at"]) + RETRY_DELAY)):
                         guard.close()
                         return None
                 attempt = None
@@ -338,6 +323,11 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
 
         result = task_runs.load_result(attempt["id"]) if complete("search") else None
         if result is None:
+            if attempt["report_ready"]:
+                error = "这份日报仍可查看。保存的检索结果无法读取，请重新检索。"
+                stage("delivery", "failed", error)
+                task_runs.finish(attempt, "failed", error)
+                return
             stage("search", "running")
             as_of = datetime.fromisoformat(attempt.get("retrieval_anchor") or attempt["started_at"])
             result = run_digest(cfg, check_duplicate=True, record=False, force=force,
@@ -353,8 +343,7 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
                                      **{key: row[key] for key in ("count", "fetched", "ms") if key in row}}
                      for row in result.health})
             attempt["item_count"] = len(result.items)
-            if not any(row["ok"] for row in result.health):
-                error = "All enabled sources failed." if result.health else "No sources are enabled."
+            if error := result.search_failure():
                 stage("search", "failed", error)
                 task_runs.save(attempt, result=result, snapshot=snapshot(result, mode))
                 task_runs.finish(attempt, "failed", error)
@@ -389,8 +378,8 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
         result.report_locale = cfg.output.get("report_language") or "zh"
 
         def publish_report(revision):
-            stage("report", "running")
             result.report_revision = revision
+            stage("report", "running", checkpoint=result if revision > 1 else None)
             save_report(result, str(path))
             attempt.update(report_ready=True, report_file=str(path), report_revision=revision)
             task_runs.stage(attempt, "report", "completed")
@@ -538,8 +527,12 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
             except Exception:
                 logging.getLogger(__name__).exception("Search or report generation failed")
                 error = "报告处理失败，请查看运行日志。"
+                retryable = (attempt["phase"] == "report" and attempt["report_ready"] and
+                             attempt.get("report_revision", 0) < 2)
+                if retryable:
+                    error = "最终日报未写入，初稿仍可查看。请继续任务以保存并投递最终日报。"
                 task_runs.stage(attempt, attempt["phase"], "failed", error)
-                task_runs.finish(attempt, "completed" if attempt["report_ready"] else "failed", error)
+                task_runs.finish(attempt, "interrupted" if retryable else "failed", error)
 
     def _start_scheduled_search(cfg: Config, due: datetime) -> bool:
         started = _begin_search(cfg, "daily", due, force=True)
@@ -835,7 +828,8 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
         from .app_settings import import_settings
         try:
             data = await request.json()
-            result = import_settings(data, config_path, expected_version=_expected_config_version(request))
+            result = await run_in_threadpool(import_settings, data, config_path,
+                                             expected_version=_expected_config_version(request))
         except ConfigurationChanged:
             return _config_conflict()
         except (ValueError, TypeError, OSError) as exc:
@@ -1242,21 +1236,8 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
             return JSONResponse({"ok": False, "error": "Save desktop schedule settings instead."},
                                 status_code=400)
         try:
-            from .cli import _plist_content
-            cfg = _cfg()
-            pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            label = _launchd_label()
-            content = _plist_content(cfg, pkg_root)
-            plist_path = os.path.join(pkg_root, "scripts", f"{label}.plist")
-            if not within(os.path.join(pkg_root, "scripts"), plist_path):
-                raise ValueError("invalid schedule label")
-            os.makedirs(os.path.dirname(plist_path), exist_ok=True)
-            with open(plist_path, "w", encoding="utf-8") as f:
-                f.write(content)
-            dest = os.path.expanduser(f"~/Library/LaunchAgents/{label}.plist")
-            subprocess.run(["cp", plist_path, dest], check=False)
-            subprocess.run(["launchctl", "unload", dest], check=False)
-            subprocess.run(["launchctl", "load", "-w", dest], check=False)
+            from .cli import _install_launchd
+            _install_launchd(_cfg(), config_path)
         except Exception as e:
             return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
         return JSONResponse({"ok": True})
@@ -1267,11 +1248,8 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
             return JSONResponse({"ok": False, "error": "Disable the schedule in desktop settings."},
                                 status_code=400)
         try:
-            label = _launchd_label()
-            dest = os.path.expanduser(f"~/Library/LaunchAgents/{label}.plist")
-            subprocess.run(["launchctl", "unload", dest], check=False)
-            if os.path.exists(dest):
-                os.remove(dest)
+            from .cli import _uninstall_launchd
+            _uninstall_launchd(_cfg())
         except Exception as e:
             return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
         return JSONResponse({"ok": True})
@@ -1316,24 +1294,30 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
             body += "<div class='empty'>No searches recorded yet. Run one first.</div>"
         body += "<p><a href='/'>← back to dashboard</a></p></div>"
         body += """<script>
+          function requireHistorySuccess(response) {
+            if (response.ok) return;
+            return response.json().then(function (data) {
+              throw new Error(data.error || 'History update failed');
+            });
+          }
           document.querySelectorAll('a.del').forEach(function (a) {
             a.addEventListener('click', function (e) {
               e.preventDefault();
               var id = a.getAttribute('data-id');
               if (!confirm('Delete history record #' + id + '?')) return;
               fetch('/api/history/' + id, { method: 'DELETE' })
-                .then(function (r) { if (!r.ok) throw new Error(); })
+                .then(requireHistorySuccess)
                 .then(function () { a.closest('tr').remove(); })
-                .catch(function () { alert('delete failed'); });
+                .catch(function (error) { alert(error.message); });
             });
           });
           var ca = document.getElementById('clearAll');
           if (ca) ca.addEventListener('click', function () {
             if (!confirm('Delete ALL history records?')) return;
             fetch('/api/history/clear', { method: 'POST' })
-              .then(function (r) { if (!r.ok) throw new Error(); })
+              .then(requireHistorySuccess)
               .then(function () { location.reload(); })
-              .catch(function () { alert('clear history failed'); });
+              .catch(function (error) { alert(error.message); });
           });
         </script>"""
         return _page(f"<!DOCTYPE html><html><head><meta charset='utf-8'>" \
@@ -1391,11 +1375,12 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
         row = hist.get_run(run_id, include_snapshot=False)
         task = row and row["task"]
         if task and task["report_ready"] and Path(task["report_file"]).is_file():
-            return _report(task["report_file"], ui, settings_link=True, full=full)
-        if row and not task and row.get("report_path"):
-            path = Path(_cfg().output_dir(), os.path.basename(row["report_path"]))
+            return _report(task["report_file"], ui, settings_link=True, full=full, expected_run_id=run_id)
+        report_rel = row.get("report_path") if row and not task else None
+        if report_rel and Path(report_rel).name == report_rel:
+            path = Path(_cfg().output_dir(), report_rel)
             if path.is_file():
-                return _report(path, ui, settings_link=True, full=full)
+                return _report(path, ui, settings_link=True, full=full, expected_run_id=run_id)
         response = _page("<h3>日报未生成或已清理。</h3>")
         response.status_code = 404
         return response
@@ -1431,21 +1416,25 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
             return _page(render_task(r["task"], list_receipts(str(run_id)), _css()))
         # if a report was saved, serve/read it
         report_rel = r.get("report_path", "")
-        if report_rel:
-            path = os.path.join(_cfg().output_dir(), report_rel)
-            if os.path.exists(path):
-                return _report(path, ui)
+        if report_rel and Path(report_rel).name == report_rel:
+            path = Path(_cfg().output_dir(), report_rel)
+            if path.is_file():
+                return _report(path, ui, expected_run_id=run_id)
         # otherwise render a summary page for skipped/failed runs
         src_summary = ", ".join(f"{k}: {v}" for k, v in sorted(r.get("source_counts", {}).items()))
+        status = escape(r["status"])
+        reason = escape(r.get("skipped_reason") or "")
+        started = escape(r["started_at"][:19].replace("T", " "))
+        finished = escape((r.get("finished_at") or r["started_at"])[:19].replace("T", " "))
         body = (
             f"<div class='wrap'><h2>Run #{r['id']}</h2>"
-            f"<p><b>Profile:</b> {r.get('profile')}</p>"
-            f"<p><b>Status:</b> <span class='{r.get('status')}'>{r.get('status')}</span>"
-            f"{(' — ' + str(r.get('skipped_reason',''))) if r.get('skipped_reason') else ''}</p>"
-            f"<p><b>Started:</b> {r.get('started_at','')[:19].replace('T',' ')}</p>"
-            f"<p><b>Finished:</b> {(r.get('finished_at') or r.get('started_at') or '')[:19].replace('T',' ')}</p>"
+            f"<p><b>Profile:</b> {escape(r['profile'])}</p>"
+            f"<p><b>Status:</b> <span class='{status}'>{status}</span>"
+            f"{(' — ' + reason) if reason else ''}</p>"
+            f"<p><b>Started:</b> {started}</p>"
+            f"<p><b>Finished:</b> {finished}</p>"
             f"<p><b>Items:</b> {r.get('item_count')}</p>"
-            f"<p><b>Sources:</b> {src_summary or '—'}</p>"
+            f"<p><b>Sources:</b> {escape(src_summary) or '—'}</p>"
             f"<p><a href='/history'>← back to history</a> · <a href='/'>dashboard</a></p>"
             f"</div>")
         return _page(f"<!DOCTYPE html><html><head><meta charset='utf-8'>" \
@@ -1463,7 +1452,10 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
         if guard is None:
             return JSONResponse({"error": "任务正在运行。"}, status_code=409)
         with guard:
-            removed = hist.delete_run(run_id)
+            try:
+                removed = hist.delete_run(run_id)
+            except hist.PendingDeliveries as exc:
+                return JSONResponse({"error": str(exc)}, status_code=409)
             _refresh_static_history()
         return JSONResponse({"deleted": removed, "run_id": run_id})
 
@@ -1473,7 +1465,10 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
         if guard is None:
             return JSONResponse({"error": "任务正在运行。"}, status_code=409)
         with guard:
-            removed = hist.clear_history()
+            try:
+                removed = hist.clear_history()
+            except hist.PendingDeliveries as exc:
+                return JSONResponse({"error": str(exc)}, status_code=409)
             _refresh_static_history()
         return JSONResponse({"deleted": removed})
 

@@ -52,6 +52,11 @@ class DigestResult:
     delta: dict | None = None
     profile_revision: str | None = None
 
+    def search_failure(self) -> str:
+        if any(row["ok"] for row in self.health):
+            return ""
+        return "All enabled sources failed." if self.health else "No sources are enabled."
+
     def counts(self) -> dict[str, int]:
         c: dict[str, int] = {}
         for it in self.items:
@@ -318,7 +323,7 @@ def _rank(item: Item, plan) -> tuple:
 def run(config: Config | None = None, logger=None, check_duplicate: bool = True,
         record: bool = True, max_age_hours: int | None = None, force: bool = False,
         mode: str = "manual", *, progress=None, cached=None, checkpoint=None,
-        check_cancelled=None, as_of: datetime | None = None) -> DigestResult:
+        check_cancelled=None, as_of: datetime | None = None, published_duplicate: bool = False) -> DigestResult:
     """Run a digest. Optionally skip if an identical query ran recently (dedup),
     and record the run into search_history."""
     config = config or DEFAULT_CONFIG()
@@ -327,7 +332,7 @@ def run(config: Config | None = None, logger=None, check_duplicate: bool = True,
 
     # Duplicate check: refuse to re-run the same query config within the window.
     if check_duplicate and not force:
-        dup = hist.is_duplicate(fingerprint, max_age_hours=max_age_hours)
+        dup = hist.is_duplicate(fingerprint, max_age_hours=max_age_hours, published=published_duplicate)
         if dup:
             final = DigestResult(
                 items=[], sections={p: [] for p in ("papers", "industry",
@@ -460,12 +465,13 @@ def run(config: Config | None = None, logger=None, check_duplicate: bool = True,
         search_window=search_window,
     )
     if record:
+        failure = final.search_failure()
         final.history_id = hist.record_run(
             fingerprint, config.profile,
-            "failed" if health and all(not row["ok"] for row in health) else "completed",
+            "failed" if failure else "completed",
             started_at, datetime.now().isoformat(), item_count=len(deduped),
             source_counts=final.counts(),
-            summary=f"{len(deduped)} items",
+            summary=failure or f"{len(deduped)} items",
             snapshot=snapshot(final, mode),
         )
     return final
@@ -542,7 +548,8 @@ def index_saved_report(result: DigestResult) -> None:
         logging.getLogger(__name__).exception("Could not index the saved report")
 
 
-def save_report(result: DigestResult, output_path: str, *, interim: bool = False) -> str:
+def save_report(result: DigestResult, output_path: str, *, interim: bool = False,
+                pending_delivery: bool = False) -> str:
     """Persist rendered HTML. Returns path."""
     from .render import render_html
     # A deduplicated (skipped) run has no content; don't overwrite an existing report.
@@ -573,7 +580,8 @@ def save_report(result: DigestResult, output_path: str, *, interim: bool = False
     # attach the (relative) report path to the history record for re-opening
     if result.history_id:
         rel = os.path.basename(output_path)
-        hist.set_report_path(result.history_id, rel, revision=result.report_revision, enriching=interim)
+        hist.set_report_path(result.history_id, rel, revision=result.report_revision,
+                             enriching=interim or pending_delivery)
     if interim:
         return output_path
     stem, _ = os.path.splitext(output_path)

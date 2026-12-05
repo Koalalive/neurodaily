@@ -46,6 +46,9 @@ jobs:
           python -m venv "$RUNNER_TEMP/wheel-venv"
           "$RUNNER_TEMP/wheel-venv/bin/python" -m pip install "$wheel"
           "$RUNNER_TEMP/wheel-venv/bin/python" -m pip check
+          "$RUNNER_TEMP/wheel-venv/bin/python" -m pip freeze --exclude neurodaily > "$RUNNER_TEMP/cli-requirements.txt"
+          python -m pip install 'pip-audit==2.10.1'
+          python -m pip_audit --disable-pip --no-deps -r "$RUNNER_TEMP/cli-requirements.txt"
           cd "$RUNNER_TEMP"
           export NEURODAILY_HOME="$RUNNER_TEMP/neurodaily-home"
           "$RUNNER_TEMP/wheel-venv/bin/neurodaily" demo --no-open

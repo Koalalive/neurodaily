@@ -48,11 +48,11 @@ class BillingTests(unittest.TestCase):
         response = httpx.Response(200, json={
             "choices": [{"finish_reason": "length", "message": {"content": '{"candidates":['}}],
         }, request=httpx.Request("POST", BASE + "/chat/completions"))
-        with mock.patch.object(ai_summary.httpx, "post", return_value=response):
+        with mock.patch.object(ai_summary._AI_CLIENT, "post", return_value=response):
             self.assertEqual(self.request(), {"content": '{"candidates":[', "finish_reason": "length"})
 
     def test_chat_completion_omits_unspecified_max_tokens(self):
-        with mock.patch.object(ai_summary.httpx, "post", return_value=_reply()) as post:
+        with mock.patch.object(ai_summary._AI_CLIENT, "post", return_value=_reply()) as post:
             self.request(max_tokens=None)
             self.assertNotIn("max_tokens", post.call_args.kwargs["json"])
             self.request(max_tokens=12000)
@@ -92,11 +92,11 @@ class BillingTests(unittest.TestCase):
             api_billing.save_settings({"rates": [cny_rate]})
             return _reply(usage=USAGE)
 
-        with mock.patch.object(ai_summary.httpx, "post", side_effect=finish_first_request):
+        with mock.patch.object(ai_summary._AI_CLIENT, "post", side_effect=finish_first_request):
             self.request(purpose="geolocation", run_id=5, profile="临床研究")
         deepseek_usage = {"prompt_cache_hit_tokens": 200, "prompt_cache_miss_tokens": 800,
                           "completion_tokens": 0}
-        with mock.patch.object(ai_summary.httpx, "post", return_value=_reply(usage=deepseek_usage)) as post:
+        with mock.patch.object(ai_summary._AI_CLIENT, "post", return_value=_reply(usage=deepseek_usage)) as post:
             self.request(temperature=0, response_format={"type": "json_object"})
         self.assertEqual(post.call_args.kwargs["json"]["temperature"], 0)
         self.assertEqual(post.call_args.kwargs["json"]["response_format"], {"type": "json_object"})
@@ -115,13 +115,13 @@ class BillingTests(unittest.TestCase):
 
     def test_cost_is_unknown_when_usage_or_cache_breakdown_is_missing(self):
         api_billing.save_settings({"rates": [_price()]})
-        with mock.patch.object(ai_summary.httpx, "post", return_value=_reply(usage={"prompt_tokens": 10,
+        with mock.patch.object(ai_summary._AI_CLIENT, "post", return_value=_reply(usage={"prompt_tokens": 10,
                                                                                      "completion_tokens": 2})):
             self.request()
             api_billing.save_settings({"rates": [_price(cached_input=None)]})
             self.request()
             self.request(model="unpriced-model")
-        with mock.patch.object(ai_summary.httpx, "post", return_value=_reply()):
+        with mock.patch.object(ai_summary._AI_CLIENT, "post", return_value=_reply()):
             self.request()
         report = api_billing.billing_report()
         self.assertEqual(report["totals"]["known_cost_calls"], 1)
@@ -136,7 +136,7 @@ class BillingTests(unittest.TestCase):
         result.history_id = 41
         cfg = {**ai_summary.DEFAULT_CFG, "base_url": BASE, "model": MODEL}
         invalid = httpx.Response(200, json={"id": "bad-shape"}, request=httpx.Request("POST", BASE))
-        with mock.patch.object(ai_summary.httpx, "post", side_effect=[httpx.ReadTimeout("secret error"),
+        with mock.patch.object(ai_summary._AI_CLIENT, "post", side_effect=[httpx.ReadTimeout("secret error"),
             invalid, _reply(content="有效的日报摘要内容。" * 20, usage=USAGE)]) as post, \
                 mock.patch("time.sleep"):
             text = ai_summary.generate(result, cfg, api_key_override=KEY)
@@ -150,12 +150,12 @@ class BillingTests(unittest.TestCase):
 
     def test_connection_errors_and_only_accounting_metadata_are_stored(self):
         with mock.patch.object(ai_summary, "load_cfg", return_value=dict(ai_summary.DEFAULT_CFG)), \
-                mock.patch.object(ai_summary.httpx, "post", return_value=_reply(status=401, response_id=KEY)):
+                mock.patch.object(ai_summary._AI_CLIENT, "post", return_value=_reply(status=401, response_id=KEY)):
             result = ai_summary.test_connection({"base_url": BASE, "model": MODEL, "api_key": KEY})
         self.assertFalse(result["ok"])
         call = api_billing.billing_report(purpose="connection_test")["calls"][0]
         self.assertEqual((call["status"], call["http_status"], call["response_id"]), ("http_error", 401, None))
-        with mock.patch.object(ai_summary.httpx, "post", return_value=_reply(usage=USAGE)):
+        with mock.patch.object(ai_summary._AI_CLIENT, "post", return_value=_reply(usage=USAGE)):
             self.request(base_url=BASE + "/private-gateway-route", profile=KEY)
         call = api_billing.billing_report(purpose="other")["calls"][0]
         self.assertEqual(call["base_url"], "https://api.example.test")
@@ -166,7 +166,7 @@ class BillingTests(unittest.TestCase):
 
     def test_logging_failure_does_not_retry_a_paid_request(self):
         with mock.patch.object(api_billing, "record_call", side_effect=sqlite3.OperationalError("secret")), \
-                mock.patch.object(ai_summary.httpx, "post", return_value=_reply(usage=USAGE)) as post, \
+                mock.patch.object(ai_summary._AI_CLIENT, "post", return_value=_reply(usage=USAGE)) as post, \
                 self.assertLogs("neurodaily.ai_summary", "WARNING") as logs:
             self.assertEqual(self.request(), {"content": "Ready."})
         post.assert_called_once()

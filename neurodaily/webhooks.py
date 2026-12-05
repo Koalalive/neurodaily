@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .security import external_url, validate_http_url
+from .security import external_url, read_private_text, validate_http_url
 from .sources.http import _SourceTransport
 
 ROOT = os.environ.get("NEURODAILY_HOME") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -29,8 +29,7 @@ _CONNECTION = httpx.Client(transport=_SourceTransport(allow_private=False,
 def load_cfg() -> dict:
     cfg = dict(DEFAULT_CFG)
     try:
-        with open(CFG_PATH, encoding="utf-8") as f:
-            cfg.update(json.load(f))
+        cfg.update(json.loads(read_private_text(CFG_PATH)))
     except Exception:
         pass
     return cfg

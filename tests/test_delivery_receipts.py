@@ -30,6 +30,7 @@ class DeliveryReceiptTests(unittest.TestCase):
         self.email = {"enabled": False, "attach_report": False}
         self.hooks = {"wecom": "https://example.test/webhook?key=private-token"}
         stack.enter_context(patch("neurodaily.history.db_path", return_value=str(folder / "history.db")))
+        stack.enter_context(patch("neurodaily.delivery._queue_path", return_value=folder / "queue.json"))
         stack.enter_context(patch("neurodaily.mailer.load_cfg", return_value=self.email))
         stack.enter_context(patch("neurodaily.mailer.render_email", return_value=("subject", "html", "text")))
         self.last_email = stack.enter_context(patch("neurodaily.mailer.save_last"))
@@ -306,3 +307,33 @@ class DeliveryReceiptTests(unittest.TestCase):
         self.assertEqual(len(list_receipts(another)), 1)
         self.assertEqual(history.clear_history(), 1)
         self.assertEqual(list_receipts(another), [])
+
+    def test_history_deletion_preserves_pending_email_until_it_is_sent(self):
+        from fastapi.testclient import TestClient
+        from neurodaily.config import DEFAULT_CONFIG
+        from neurodaily.webapp import create_app
+
+        root = Path(self.report).parent
+        cfg = DEFAULT_CONFIG()
+        cfg.output["dir"] = str(root)
+        path = cfg.save(str(root / "config.json"))
+        address = "lab@example.test"
+        profile = self.result.config_profile
+        self.email.update(enabled=True, to=[address])
+        destination = _destination("email", address)
+        delivery_receipts.prepare(self.task_id, profile, [(destination, "email", "email 1")])
+        Path(self.report).write_text("<html>Queued report</html>", encoding="utf-8")
+        delivery._queue_email(self.task_id, self.report, profile,
+                              {"address": address}, "2026-11-21T13:00:00")
+        client = TestClient(create_app(path))
+        for request, url in ((client.delete, f"/api/history/{self.task_id}"),
+                             (client.post, "/api/history/clear")):
+            response = request(url)
+            self.assertEqual(response.status_code, 409)
+            self.assertIn("待发送邮件", response.json()["error"])
+        self.assertEqual(len(delivery._read_queue()), 1)
+        with patch("neurodaily.task_runs.load_result", return_value=self.result):
+            self.assertEqual(delivery.run_email_queue(datetime(2026, 11, 21, 14)), {address: "ok"})
+        with patch("neurodaily.webapp._refresh_static_history"):
+            self.assertTrue(client.delete(f"/api/history/{self.task_id}").json()["deleted"])
+        self.send_mail.assert_called_once()

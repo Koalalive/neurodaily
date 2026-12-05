@@ -6,6 +6,9 @@ PY=".venv/bin/python"; [ -x "$PY" ] || PY="python3"
 test_home=$(mktemp -d "${TMPDIR:-/tmp}/neurodaily-test.XXXXXX")
 trap 'rm -rf -- "$test_home"' EXIT
 export NEURODAILY_HOME="$test_home"
+export NEURODAILY_NO_OPEN=1
+unset DEEPSEEK_API_KEY OPENAI_API_KEY OPENALEX_API_KEY NEURODAILY_LLM_API_KEY NEURODAILY_SMTP_PASSWORD
+unset NEURODAILY_WEB_PASSWORD NEURODAILY_WEB_ORIGIN NEURODAILY_ALLOW_SECRET_EXPORT
 
 echo "[1/6] compile"
 "$PY" -m compileall -q neurodaily scripts

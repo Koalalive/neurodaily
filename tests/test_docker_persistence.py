@@ -64,6 +64,7 @@ esac
             env["PATH"] = str(folder / "bin") + os.pathsep + env["PATH"]
             env["ND_DOCKER_CALLS"] = str(folder / "calls")
             env["VOLUMES"] = "1"
+            env["NEURODAILY_WEB_PASSWORD"] = "long-disposable-workspace-fixture"
             result = subprocess.run(["bash", str(folder / "scripts/docker_deploy.sh"), "run"],
                                     env=env, capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)

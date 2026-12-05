@@ -81,7 +81,7 @@ def _future_due(recipient: dict, now: datetime | None = None) -> str:
 
 
 def _queue_email(task_id: str, report_path: str, profile: str, recipient: dict, due: str) -> None:
-    delivery_receipts.enqueue_email(task_id=task_id, report_path=report_path, profile=profile,
+    delivery_receipts.enqueue_email(task_id=task_id, report_path=str(Path(report_path).resolve()), profile=profile,
                                     address=recipient["address"].strip(),
                                     language=recipient.get("language") or "zh", due=due)
 

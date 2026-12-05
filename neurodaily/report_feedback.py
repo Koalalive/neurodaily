@@ -19,6 +19,11 @@ _RUN_META = re.compile(r'<meta name="nd-report-run-id" content="([1-9][0-9]{0,17
 _KINDS = {"paper", "trial", "news", "policy", "funding", "drug", "device", "conference"}
 
 
+def report_run_id(html: str) -> int | None:
+    match = _RUN_META.search(html)
+    return int(match[1]) if match else None
+
+
 def record_key(record: dict) -> str:
     kind = record.get("kind", "")
     aliases = sorted(_aliases(record))
@@ -58,17 +63,17 @@ def _formal_report(run_id: int, profile: str) -> dict | None:
 
 def attach_controls(html: str, path: Path, profile: str, *, compact=None) -> tuple[str, bool]:
     """Add local application code only when the file matches formal history."""
-    meta = _RUN_META.search(html)
-    if not meta or not (row := _formal_report(int(meta[1]), profile)):
+    run_id = report_run_id(html)
+    if run_id is None or not (row := _formal_report(run_id, profile)):
         return html, False
     task_path = (row.get("task") or {}).get("report_file")
     if path.name != row["report_path"] or (task_path and Path(task_path).resolve() != path.resolve()):
         return html, False
     if compact is not None:
-        html = compact(int(meta[1]))
+        html = compact(run_id)
     revision = row["report_revision"] or 1
     enriching = ' data-enriching="true"' if row["report_enriching"] and not row.get("task") else ""
-    controls = (f'<div id="nd-report-feedback" data-run-id="{int(meta[1])}" data-revision="{revision}"{enriching} hidden></div>'
+    controls = (f'<div id="nd-report-feedback" data-run-id="{run_id}" data-revision="{revision}"{enriching} hidden></div>'
                 f'<script src="{ASSET_URL}" defer></script>')
     if "</body>" not in html:
         return html, False
@@ -150,8 +155,7 @@ def router(optimizer):
             report = read_report(path)
         except OSError:
             return None
-        meta = _RUN_META.search(report.html)
-        return report if meta and int(meta[1]) == run_id else None
+        return report if report_run_id(report.html) == run_id else None
 
     @api.get("/{run_id}/records")
     def report_record_page(run_id: int, section: str, offset: int = Query(0, ge=0, le=2**31-1)):

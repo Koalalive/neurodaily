@@ -5,6 +5,7 @@ import ipaddress
 import os
 import re
 import socket
+import stat
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -114,6 +115,37 @@ def public_addresses(host: str, port: int, allow_private: bool = False,
     if not allow_private:
         _check_public_addresses(addresses, allow_fake_ip=allow_fake_ip)
     return addresses
+
+
+def service_addresses(host: str, port: int, private_hosts_env: str, *,
+                      loopback_only: bool = False, fake_ip_hosts: frozenset[str] = frozenset()) -> tuple[str, ...]:
+    allowed = {entry.strip().casefold().rstrip(".") for entry in os.environ.get(private_hosts_env, "").split(",")}
+    normalized = host.casefold().rstrip(".")
+    private = normalized in allowed
+    allow_fake_ip = not loopback_only and normalized in fake_ip_hosts
+    addresses = public_addresses(host, port, allow_private=private, allow_fake_ip=allow_fake_ip)
+    for raw in addresses:
+        address = ipaddress.ip_address(raw)
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+            address = address.ipv4_mapped
+        if loopback_only and not address.is_loopback:
+            raise ValueError("Unencrypted model connections must stay on loopback")
+        if (address.is_link_local or address.is_multicast or address.is_unspecified
+                or (address.is_reserved and not address.is_loopback)):
+            raise ValueError("Service resolves to a restricted address")
+    return addresses
+
+
+def read_private_text(path: str) -> str:
+    """Tighten legacy credential files before reading them on POSIX."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), encoding="utf-8") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("Credential storage must be a regular file")
+        if os.name != "nt" and info.st_uid == os.geteuid() and info.st_mode & 0o077:
+            os.fchmod(file.fileno(), info.st_mode & 0o600)
+        return file.read()
 
 
 def _check_public_addresses(hosts, *, allow_fake_ip: bool = False) -> None:

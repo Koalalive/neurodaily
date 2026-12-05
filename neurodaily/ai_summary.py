@@ -20,13 +20,14 @@ import logging
 import os
 import re
 from datetime import datetime, timezone
-from tempfile import NamedTemporaryFile
 from threading import BoundedSemaphore
 from urllib.parse import urlsplit
 
 import httpx
 
 from . import api_billing
+from .security import read_private_text, service_addresses, validate_http_url
+from .sources.http import _SourceTransport
 
 ROOT = os.environ.get("NEURODAILY_HOME") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CFG_PATH = os.path.join(ROOT, "config", "ai_summary.json")
@@ -52,6 +53,17 @@ try:
 except (TypeError, ValueError):
     _AI_CONCURRENCY = 0
 _AI_LIMIT = BoundedSemaphore(_AI_CONCURRENCY) if _AI_CONCURRENCY else None
+_MODEL_FAKE_IP_HOSTS = frozenset({"api.deepseek.com", "api.openai.com"})
+
+
+class _ModelTransport(_SourceTransport):
+    def _addresses(self, request: httpx.Request, host: str, port: int) -> tuple[str, ...]:
+        return service_addresses(host, port, "NEURODAILY_AI_PRIVATE_HOSTS",
+                                 loopback_only=request.url.scheme == "http", fake_ip_hosts=_MODEL_FAKE_IP_HOSTS)
+
+
+_AI_CLIENT = httpx.Client(transport=_ModelTransport(limits=httpx.Limits(max_keepalive_connections=0)),
+                         follow_redirects=False, trust_env=False)
 
 SYSTEM_PROMPT = (
     "你是神经科学与生物医药领域的资深情报分析师。仅依据用户提供的今日抓取条目，"
@@ -91,8 +103,7 @@ SYSTEM_PROMPTS = {
 def load_cfg() -> dict:
     cfg = dict(DEFAULT_CFG)
     try:
-        with open(CFG_PATH, encoding="utf-8") as f:
-            cfg.update(json.load(f))
+        cfg.update(json.loads(read_private_text(CFG_PATH)))
     except Exception:
         pass
     return cfg
@@ -105,10 +116,9 @@ def _key_and_source(cfg: dict) -> tuple[str, str]:
     if key := os.environ.get(cfg.get("api_key_env", ""), ""):
         return key, "environment"
     try:
-        with open(os.path.expanduser(cfg.get("api_key_file", "")), encoding="utf-8") as f:
-            key = f.read().strip()
-            if key:
-                return key, "file"
+        key = read_private_text(os.path.expanduser(cfg.get("api_key_file", ""))).strip()
+        if key:
+            return key, "file"
     except (OSError, TypeError, ValueError):
         pass
     return "", ""
@@ -131,6 +141,7 @@ def _api_base(value: str) -> str:
         raise ValueError("API 地址或端口格式无效。") from None
     if not host or parts.username is not None or parts.query or parts.fragment:
         raise ValueError("请填写不含账号、密钥或查询参数的 API 地址。")
+    validate_http_url(base, resolve=False, allow_private=True)
     if parts.scheme == "http":
         try:
             local = ipaddress.ip_address(host).is_loopback
@@ -140,8 +151,6 @@ def _api_base(value: str) -> str:
             return base
     if parts.scheme != "https":
         raise ValueError("远程 API 地址请使用 HTTPS。本机模型可以使用 HTTP。")
-    from .security import validate_http_url
-    validate_http_url(base, resolve=False)
     return base
 
 
@@ -182,21 +191,12 @@ def _settings_draft(draft: dict, current: dict) -> tuple[dict, str]:
 
 
 def save_settings(draft: dict) -> dict:
+    from .app_settings import _write
+
     cfg, key = _settings_draft(draft, load_cfg())
     if key:
         cfg["api_key"] = key
-    folder = os.path.dirname(CFG_PATH)
-    os.makedirs(folder, exist_ok=True)
-    temp_path = None
-    try:
-        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=folder, delete=False) as temp:
-            temp_path = temp.name
-            json.dump(cfg, temp, ensure_ascii=False, indent=2)
-        os.chmod(temp_path, 0o600)
-        os.replace(temp_path, CFG_PATH)
-    finally:
-        if temp_path and os.path.exists(temp_path):
-            os.unlink(temp_path)
+    _write(CFG_PATH, cfg)
     return public_settings(cfg)
 
 
@@ -522,18 +522,11 @@ def _chat_request(base_url: str, model: str, key: str, messages: list[dict],
         return value
 
     try:
-        host = urlsplit(base_url).hostname
-        try:
-            local = ipaddress.ip_address(host).is_loopback
-        except ValueError:
-            local = host == "localhost"
         if _AI_LIMIT is None:
-            response = httpx.post(url, headers={"Authorization": f"Bearer {key}"}, json=request,
-                                  timeout=timeout, trust_env=not local)
+            response = _AI_CLIENT.post(url, headers={"Authorization": f"Bearer {key}"}, json=request, timeout=timeout)
         else:
             with _AI_LIMIT:
-                response = httpx.post(url, headers={"Authorization": f"Bearer {key}"}, json=request,
-                                      timeout=timeout, trust_env=not local)
+                response = _AI_CLIENT.post(url, headers={"Authorization": f"Bearer {key}"}, json=request, timeout=timeout)
         response.raise_for_status()
         status = "invalid_response"
         body = response.json()

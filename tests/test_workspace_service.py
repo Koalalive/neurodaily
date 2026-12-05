@@ -2,7 +2,9 @@ import contextlib
 import errno
 import io
 from pathlib import Path
+import plistlib
 import socket
+import subprocess
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
@@ -74,6 +76,62 @@ class WorkspaceServiceTests(TestCase):
             self.assertEqual(self.invoke("service", "restart", "--port", "8032"), 0)
             stop.assert_called_once_with(8032, self.workspace)
             start.assert_called_once_with(8032, self.workspace.config)
+
+    def test_startup_timeout_reaps_the_child_it_started(self):
+        with patch.object(workspace_service, "active_workspace", return_value=None), \
+             patch.object(workspace_service, "port_open", return_value=False), \
+             patch.object(cli.time, "monotonic", side_effect=[0, 31]), \
+             patch.object(cli.subprocess, "Popen") as spawn:
+            process = spawn.return_value
+            process.poll.return_value = None
+            process.wait.side_effect = [subprocess.TimeoutExpired("fixture", 5), 0]
+            self.assertEqual(self.invoke("service", "start", "--port", "8032"), 1)
+            process.terminate.assert_called_once()
+            process.kill.assert_called_once()
+            self.assertEqual(process.wait.call_count, 2)
+
+    def test_launchd_dry_run_uses_selected_profile_without_installing(self):
+        from neurodaily.config import DEFAULT_CONFIG
+
+        config = self.folder / "research & development.json"
+        cfg = DEFAULT_CONFIG()
+        cfg.output["dir"] = str(self.folder / "reports")
+        cfg.save(str(config))
+        mock_package = self.folder / "fixture-package" / "neurodaily" / "cli.py"
+        with (patch.object(cli, "__file__", str(mock_package)),
+              patch.object(cli.subprocess, "run") as run,
+              contextlib.redirect_stdout(io.StringIO()) as out):
+            status = cli.main(["--config", str(config), "launchd", "--dry-run", "install"])
+        self.assertEqual(status, 0)
+        run.assert_not_called()
+        self.assertFalse((mock_package.parent.parent / "scripts").exists())
+        self.assertFalse((self.folder / "reports").exists())
+        plist = plistlib.loads(out.getvalue().split("\n", 1)[1].encode("utf-8"))
+        self.assertEqual(plist["ProgramArguments"][1:],
+                         ["-m", "neurodaily", "--config", str(config), "run", "--mode", "daily", "--dedupe"])
+
+    def test_launchd_installs_and_removes_queue_worker_for_the_same_config(self):
+        from neurodaily.config import DEFAULT_CONFIG
+
+        path = self.folder / "fixture.json"
+        cfg = DEFAULT_CONFIG()
+        cfg.scheduled["launchd"] = {"label": "com.neurodaily.fixture"}
+        cfg.save(str(path))
+        home = self.folder / "home"
+        agents = home / "Library" / "LaunchAgents"
+        daily = agents / "com.neurodaily.fixture.plist"
+        queue = agents / "com.neurodaily.fixture.mail.plist"
+        with patch.object(Path, "home", return_value=home), patch.object(cli.subprocess, "run") as run:
+            self.assertEqual(self.invoke("--config", str(path), "launchd", "install"), 0)
+            self.assertEqual([call.args[0][-1] for call in run.call_args_list], [str(queue), str(daily)])
+            job = plistlib.loads(queue.read_bytes())
+            self.assertEqual(job["ProgramArguments"][1:],
+                             ["-m", "neurodaily", "--config", str(path), "mail", "--flush-queue"])
+            self.assertEqual(job["StartInterval"], 60)
+            self.assertEqual(plistlib.loads(daily.read_bytes())["StartCalendarInterval"]["Hour"], 8)
+            self.assertEqual(self.invoke("--config", str(path), "launchd", "uninstall"), 0)
+            self.assertFalse(daily.exists())
+            self.assertFalse(queue.exists())
 
     def test_registration_cleans_up_state_and_checks_process_identity(self):
         with workspace_service.register_workspace(8032, Path(self.workspace.config)) as instance:

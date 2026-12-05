@@ -53,6 +53,87 @@ class SearchTaskTests(unittest.TestCase):
         self.assertNotIn("snapshot", row)
         self.assertTrue(row["has_snapshot"])
 
+    def test_unreadable_checkpoint_keeps_saved_report_accessible_after_restart(self):
+        run_id = self.client.post("/api/run?force=1").json()["task_id"]
+        restarted = TestClient(create_app(self.config_path))
+        checkpoints = (b"incomplete compressed fixture", "incomplete legacy JSON", '{"items": []}')
+        for checkpoint in checkpoints:
+            with self.subTest(checkpoint=checkpoint), closing(history._connect()) as conn:
+                with conn:
+                    conn.execute("UPDATE search_history SET checkpoint=? WHERE id=?", (checkpoint, run_id))
+                with self.assertLogs("neurodaily.task_runs", level="WARNING"):
+                    self.assertEqual(restarted.get("/api/status").status_code, 200)
+                self.assertEqual(restarted.get(f"/history/{run_id}/report").status_code, 200)
+                with self.assertLogs("neurodaily.task_runs", level="WARNING"):
+                    self.assertEqual(restarted.post(f"/api/history/{run_id}/delivery/fixture/retry").status_code, 404)
+
+    def test_resume_with_unreadable_checkpoint_preserves_report_and_avoids_delivery(self):
+        task = task_runs.begin(self.cfg, "manual", None)
+        report_path = self.folder / "interrupted.html"
+        report_path.write_text("<html><body>Earlier partial report</body></html>", encoding="utf-8")
+        task.update(report_ready=True, report_file=str(report_path), report_revision=1)
+        task_runs.stage(task, "search", "completed")
+        task_runs.save(task, result=self.result)
+        task_runs.finish(task, "interrupted")
+        run_id = task["id"]
+        with closing(history._connect()) as conn, conn:
+            conn.execute("UPDATE search_history SET checkpoint=? WHERE id=?", (b"damaged", run_id))
+        with (mock.patch("neurodaily.delivery.deliver_report") as deliver,
+              self.assertLogs("neurodaily.task_runs", level="WARNING")):
+            self.assertEqual(self.client.post(f"/api/run/{run_id}/resume").status_code, 200)
+        self.digest.assert_not_called()
+        deliver.assert_not_called()
+        self.assertEqual(history.get_run(run_id)["status"], "failed")
+        self.assertIn("Earlier partial report", self.client.get(f"/history/{run_id}/report").text)
+
+    def test_scheduled_final_report_failure_resumes_saved_enrichment_before_delivery(self):
+        from neurodaily import digest
+
+        ready = Event()
+        scheduled = {}
+        due = datetime.now().replace(hour=8, minute=0, second=0, microsecond=0)
+        save_report = digest.save_report
+
+        def capture_schedule(_stop, _load, start):
+            scheduled["start"] = start
+            ready.set()
+
+        def summarize(report, *_args, **_kwargs):
+            report.ai_summaries = {"zh": "Recovered enrichment fixture"}
+            return report.ai_summaries
+
+        def persist(result, path, **kwargs):
+            if result.report_revision == 2 and not allow_final:
+                raise OSError("fixture disk failure")
+            return save_report(result, path, **kwargs)
+
+        allow_final = False
+        with (mock.patch("neurodaily.webapp.run_schedule", side_effect=capture_schedule),
+              mock.patch.object(digest, "save_report", side_effect=persist),
+              mock.patch("neurodaily.ai_summary.generate_all", side_effect=summarize) as ai,
+              mock.patch("neurodaily.delivery.deliver_report", return_value={}) as deliver,
+              self.assertLogs("neurodaily.webapp", level="ERROR"),
+              TestClient(create_app(self.config_path, desktop=True)) as client):
+            self.assertTrue(ready.wait(5))
+            self.assertFalse(scheduled["start"](self.cfg, due))
+            task = history.list_runs(limit=1)[0]["task"]
+            run_id = task["id"]
+            self.assertEqual((task["status"], task["report_ready"], task["report_revision"]),
+                             ("interrupted", True, 1))
+            self.assertEqual(history.desktop_schedule_result(self.cfg.profile, due)["status"], "failed")
+            self.assertFalse(scheduled["start"](self.cfg, due))  # Automatic retry waits for the cooldown.
+            deliver.assert_not_called()
+            allow_final = True
+            with mock.patch("neurodaily.webapp.RETRY_DELAY", timedelta(0)):
+                self.assertTrue(scheduled["start"](self.cfg, due))
+            final = history.get_run(run_id)["task"]
+            self.assertEqual((final["status"], final["report_revision"]), ("completed", 2))
+            self.assertEqual(history.desktop_schedule_result(self.cfg.profile, due)["status"], "completed")
+            self.assertIn("Recovered enrichment fixture", client.get(f"/history/{run_id}/report").text)
+            ai.assert_called_once()
+            deliver.assert_called_once()
+            self.digest.assert_called_once()
+
     def test_daily_cli_publishes_before_enrichment_and_delivers_only_final_report(self):
         from neurodaily import cli
         from neurodaily.digest import snapshot
@@ -91,16 +172,197 @@ class SearchTaskTests(unittest.TestCase):
                 first = self.client.get(f"/api/history/{result.history_id}?summary=1").json()
                 self.assertEqual((first["status"], first["report_revision"]), ("running", 1))
                 self.assertEqual(self.client.get("/api/ui/reports?after=0").json()["reports"], [first])
+                self.assertEqual(self.client.post("/api/run?force=1").status_code, 409)
                 delivery.assert_not_called()
             finally:
                 release.set()
             self.assertEqual(run.result(15), 0)
-            delivery.assert_called_once_with(result, str(path))
+            delivery.assert_called_once_with(result, str(path), task_id=str(result.history_id))
         self.assertIn("Final fixture summary", path.read_text())
         final = self.client.get(f"/api/history/{result.history_id}?summary=1").json()
         self.assertEqual((final["status"], final["report_revision"]), ("completed", 2))
         timings = history.get_run(result.history_id)["stage_seconds"]
         self.assertTrue({"search", "first_report", "ai", "geolocation", "topics", "final_report", "delivery"} <= timings.keys())
+
+    def test_cli_respects_the_lock_held_by_a_web_search(self):
+        from neurodaily import cli
+
+        guard = task_runs.acquire()
+        self.assertIsNotNone(guard)
+        with (guard, mock.patch("neurodaily.digest.run", return_value=self.result) as search,
+              mock.patch("neurodaily.cli._enrich_report"), mock.patch("neurodaily.digest.save_report"),
+              mock.patch("neurodaily.delivery.deliver_report"), mock.patch("neurodaily.notify.notify_on_this_day"),
+              redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+            status = cli.main(["--config", self.config_path, "run", "--no-open"])
+        self.assertEqual(status, 1)
+        search.assert_not_called()
+
+    def test_daily_cli_records_failure_without_overwriting_or_delivering(self):
+        from neurodaily import cli
+
+        path = self.folder / "daily-cli.html"
+        path.write_text("Previous readable report", encoding="utf-8")
+        failed = {"source": "fixture", "count": 0, "ms": 2, "ok": False, "status": "failed"}
+        for health in ([], [failed]):
+            with (self.subTest(health=health),
+                  mock.patch("neurodaily.digest._fetch_sources", return_value=([], health)),
+                  mock.patch("neurodaily.cli._enrich_report") as enrich,
+                  mock.patch("neurodaily.delivery.deliver_report") as deliver,
+                  mock.patch("neurodaily.notify.notify_on_this_day"),
+                  redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+                status = cli.main(["--config", self.config_path, "run", "--mode", "daily",
+                                   "--output", str(path), "--no-open"])
+                self.assertEqual(status, 1)
+                self.assertEqual(path.read_text(encoding="utf-8"), "Previous readable report")
+                history_row = history.list_runs(limit=1)[0]
+                self.assertEqual(history_row["status"], "failed")
+                self.assertFalse(history_row["report_path"])
+                enrich.assert_not_called()
+                deliver.assert_not_called()
+
+    def test_daily_cli_keeps_interim_report_if_final_write_fails(self):
+        from neurodaily import cli, digest
+
+        path = self.folder / "interim.html"
+        save_report = digest.save_report
+        healthy = {"source": "fixture", "count": 0, "ms": 2, "ok": True, "status": "ok"}
+
+        def persist(result, output_path, *, interim=False, pending_delivery=False):
+            if interim:
+                return save_report(result, output_path, interim=True)
+            raise OSError("fixture write failure")
+
+        with (mock.patch.object(digest, "_fetch_sources", return_value=([], [healthy])),
+              mock.patch.object(digest, "save_report", side_effect=persist),
+              mock.patch.object(cli, "_enrich_report"),
+              mock.patch("neurodaily.delivery.deliver_report") as deliver,
+              redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+            status = cli.main(["--config", self.config_path, "run", "--mode", "daily",
+                               "--output", str(path), "--no-open"])
+        self.assertEqual(status, 1)
+        row = history.list_runs(limit=1)[0]
+        self.assertEqual((row["status"], row["report_enriching"], row["report_revision"]), ("failed", 0, 1))
+        self.assertEqual(self.client.get(f"/history/{row['id']}/report").status_code, 200)
+        self.assertIsNone(history.desktop_schedule_result(self.cfg.profile, datetime.now().replace(hour=8)))
+        deliver.assert_not_called()
+
+    def test_daily_cli_dedupes_final_reports_and_retries_incomplete_reports(self):
+        from neurodaily import cli, digest
+
+        healthy = {"source": "fixture", "count": 0, "ms": 2, "ok": True, "status": "ok"}
+        stamp = datetime.now().isoformat()
+        fingerprint = history.compute_fingerprint(self.cfg, "daily")
+        for has_interim in (False, True):
+            run_id = history.record_run(fingerprint, self.cfg.profile, "completed", stamp, stamp)
+            if has_interim:
+                history.set_report_path(run_id, "earlier-interim.html", revision=1, enriching=True)
+        args = ["--config", self.config_path, "run", "--mode", "daily", "--dedupe", "--no-open"]
+        with (mock.patch.object(digest, "_fetch_sources", return_value=([], [healthy])) as fetch,
+              mock.patch.object(cli, "_enrich_report"),
+              mock.patch("neurodaily.delivery.deliver_report", side_effect=[OSError("fixture queue failure"), {}]) as deliver,
+              mock.patch("neurodaily.notify.notify_on_this_day"), redirect_stdout(StringIO()),
+              redirect_stderr(StringIO())):
+            self.assertEqual(cli.main(args), 1)
+            failed = history.list_runs(limit=1)[0]
+            self.assertEqual((failed["status"], failed["report_revision"]), ("failed", 2))
+            self.assertEqual(cli.main(args), 0)
+            self.assertEqual(history.list_runs(limit=1)[0]["report_revision"], 2)
+            self.assertEqual(cli.main(args), 0)
+            self.assertEqual(history.list_runs(limit=1)[0]["status"], "skipped")
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(deliver.call_count, 2)
+
+    def test_standalone_cli_queues_and_flushes_email_at_recipient_time(self):
+        from neurodaily import cli, delivery, digest, mailer
+
+        address = "researcher@example.test"
+        recipient = {"address": address, "time": "18:30", "language": "zh"}
+        report = self.folder / "fixed.html"
+        queue_file = self.folder / "queue.json"
+        result = self.result
+        morning = datetime(2026, 12, 4, 8)
+
+        def search(cfg, **_kwargs):
+            result.config = cfg
+            stamp = morning.isoformat()
+            result.history_id = history.record_run("cli-test", cfg.profile, "completed", stamp, stamp)
+            return result
+
+        with (mock.patch.object(digest, "run", side_effect=search),
+              mock.patch.object(cli, "_enrich_report"), mock.patch("neurodaily.notify.notify_on_this_day"),
+              mock.patch.object(mailer, "load_cfg", return_value={
+                  "enabled": True, "attach_report": False, "recipients": [recipient],
+              }),
+              mock.patch.object(mailer, "_password", return_value="fixture"),
+              mock.patch.object(mailer, "send_with_retry") as send,
+              mock.patch.object(delivery, "_queue_path", return_value=queue_file),
+              mock.patch.object(delivery, "datetime", wraps=datetime) as clock,
+              redirect_stdout(StringIO())):
+            clock.now.return_value = morning
+            self.assertEqual(cli.main(["--config", self.config_path, "run", "--mode", "daily", "--no-open",
+                                       "--output", os.path.relpath(report)]), 0)
+            run_id = result.history_id
+            entry, = delivery._read_queue()
+            self.assertEqual((entry["task_id"], entry["due"]), (str(run_id), "2026-12-04T18:30"))
+            self.assertEqual(entry["report_path"], str(report.resolve()))
+            self.assertEqual(task_runs.load_result(run_id).items[0].title, result.items[0].title)
+            send.assert_not_called()
+
+            flush = ["--config", self.config_path, "mail", "--flush-queue"]
+            clock.now.return_value = morning.replace(hour=18, minute=29)
+            self.assertEqual(cli.main(flush), 0)
+            send.assert_not_called()
+            clock.now.return_value = morning.replace(hour=18, minute=30)
+            self.cfg.scheduled["paused"] = True
+            self.cfg.save(self.config_path)
+            self.assertEqual(cli.main(flush), 0)
+            send.assert_not_called()
+            self.cfg.scheduled["paused"] = False
+            self.cfg.save(self.config_path)
+            self.assertEqual(cli.main(flush), 0)
+            self.assertEqual(cli.main(flush), 0)
+        self.assertEqual(delivery_receipts.list_receipts(str(run_id))[0]["status"], "accepted")
+        send.assert_called_once()
+
+    def test_cli_saves_successful_empty_runs_to_distinct_files(self):
+        from neurodaily import cli
+
+        self.cfg.output["filename_format"] = "saved.html"
+        self.cfg.save(self.config_path)
+        healthy = {"source": "fixture", "count": 0, "ms": 2, "ok": True, "status": "ok"}
+        with (mock.patch("neurodaily.digest._fetch_sources", return_value=([], [healthy])),
+              mock.patch.object(cli, "_enrich_report"),
+              mock.patch("neurodaily.delivery.deliver_report", return_value=[]),
+              mock.patch("neurodaily.notify.notify_on_this_day"),
+              redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+            for _ in range(2):
+                self.assertEqual(cli.main(["--config", self.config_path, "run", "--no-open"]), 0)
+        runs = history.list_runs(limit=2)
+        self.assertNotEqual(runs[0]["report_path"], runs[1]["report_path"])
+        for row in runs:
+            self.assertEqual((row["status"], row["item_count"]), ("completed", 0))
+            report = self.client.get(f"/history/{row['id']}/report")
+            self.assertEqual(report.status_code, 200)
+            self.assertIn(f'name="nd-report-run-id" content="{row["id"]}"', report.text)
+
+    def test_offline_demo_does_not_replace_formal_report_or_notify(self):
+        from neurodaily import cli
+
+        self.cfg.output["filename_format"] = "saved.html"
+        self.cfg.save(self.config_path)
+        self.result.on_this_day = [{"year": 2000, "title": "Fixture event"}]
+        previous = self.folder / "saved.html"
+        previous.write_text("Formal report", encoding="utf-8")
+        with (mock.patch.object(demo, "build_result", return_value=self.result),
+              mock.patch("neurodaily.onthisday.is_enabled", return_value=True),
+              mock.patch("neurodaily.onthisday.should_notify", return_value=True),
+              mock.patch("neurodaily.notify.notify_on_this_day") as notify,
+              mock.patch("neurodaily.delivery.deliver_report") as deliver, redirect_stdout(StringIO())):
+            self.assertEqual(cli.main(["--config", self.config_path, "demo", "--no-open"]), 0)
+        self.assertEqual(previous.read_text(encoding="utf-8"), "Formal report")
+        self.assertTrue((self.folder / "neurodaily_demo_saved.html").is_file())
+        notify.assert_not_called()
+        deliver.assert_not_called()
 
     def test_report_is_available_during_ai_and_exclusion_survives_app_restart(self):
         entered, release = Event(), Event()

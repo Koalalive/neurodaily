@@ -81,6 +81,8 @@ launchctl load  -w ~/Library/LaunchAgents/com.neurodaily.daily.plist    # 恢复
 
 > ℹ️ 注意：`scheduled.enabled` 字段对已安装的 plist **不生效**——要真正停用请用上面的 `unload` 或 `launchd uninstall`。
 
+`neurodaily run` 会把尚未到发送时间的邮件保存到当前工作区的投递队列。Web 服务和桌面应用运行时会处理队列。macOS 独立定时检索使用 `launchd install` 安装独立的邮件任务，每分钟检查到期邮件。已有 LaunchAgent 的用户重新运行安装命令即可补上这个任务。其他独立 CLI 部署可通过系统调度器定期运行 `neurodaily mail --flush-queue`，并沿用检索时的 `--config` 和运行目录。
+
 ---
 
 ## 2. 配置（config.json）

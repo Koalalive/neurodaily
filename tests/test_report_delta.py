@@ -191,3 +191,27 @@ class ReportDeltaTests(TestCase):
         self.config.profile = "other"
         self.config.save(self.config_path)
         self.assertEqual(client.get(f"{url}/{key}").status_code, 404)
+
+    def test_reused_cli_filename_does_not_open_a_different_run_from_history(self):
+        old, _ = self._report("daily.html", "23", [paper("Older report entry", "10.1000/older")], [source("pubmed")])
+        new, _ = self._report("daily.html", "24", [paper("Newer report entry", "10.1000/newer")], [source("pubmed")])
+        client = TestClient(create_app(self.config_path))
+        for path in (f"/history/{old.history_id}", f"/history/{old.history_id}/report", f"/history/{old.history_id}/report?full=1"):
+            with self.subTest(path=path):
+                self.assertEqual(client.get(path).status_code, 404)
+        self.assertIn("Newer report entry", client.get(f"/history/{new.history_id}/report").text)
+
+    def test_legacy_history_summary_escapes_record_labels(self):
+        run_id = history.record_run("fp", "Research & Education", "skipped",
+                                    "2026-11-24T08:00:00", "2026-11-24T08:00:01",
+                                    skipped_reason="A < B", source_counts={"Trials & studies": 0})
+        response = TestClient(create_app(self.config_path)).get(f"/history/{run_id}")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Research &amp; Education", response.text)
+        self.assertIn("A &lt; B", response.text)
+        self.assertIn("Trials &amp; studies", response.text)
+        history.set_report_path(run_id, "research & development.html")
+        offline = history.render_history_page()
+        self.assertIn("A &lt; B", offline)
+        self.assertIn("Trials &amp; studies", offline)
+        self.assertIn("href='./research%20%26%20development.html'", offline)

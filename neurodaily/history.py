@@ -15,6 +15,8 @@ import time
 import hashlib
 from contextlib import closing, contextmanager
 from datetime import datetime
+from html import escape
+from urllib.parse import quote
 from uuid import uuid4
 
 from .records import record_details, record_ids
@@ -69,7 +71,8 @@ def desktop_schedule_result(profile: str, due: datetime | None = None) -> dict |
                 # copy after the scheduled run already finished.
                 for candidate in conn.execute(
                     "SELECT id, finished_at, snapshot FROM search_history "
-                    "WHERE profile=? AND status='completed' AND finished_at LIKE ? "
+                    "WHERE profile=? AND task IS NULL AND status='completed' AND finished_at LIKE ? "
+                    "AND report_path<>'' AND report_enriching=0 "
                     "ORDER BY finished_at DESC", (profile, due.date().isoformat() + '%')
                 ):
                     try:
@@ -302,30 +305,21 @@ def mark_delivered(profile: str, destination: str, ids, *,
         mark_delivered(profile, destination, ids, connection=conn)
 
 
-def is_duplicate(fingerprint: str, max_age_hours: int | None = None) -> dict | None:
-    """Return the most recent completed/skipped run with the same fingerprint if it
-    is 'recent enough' (default: within the same calendar day), else None."""
+def is_duplicate(fingerprint: str, max_age_hours: int | None = None,
+                 *, published: bool = False) -> dict | None:
+    """Find a recent equivalent run, optionally requiring a published final report."""
     init_db()
-    cutoff = None
-    if max_age_hours is not None:
-        cutoff = datetime.fromtimestamp(time.time() - max_age_hours * 3600).isoformat()
+    cutoff = (datetime.fromtimestamp(time.time() - max_age_hours * 3600).isoformat()
+              if max_age_hours is not None else datetime.now().strftime("%Y-%m-%dT00:00:00"))
+    eligible = ("status='completed' AND report_path<>'' AND report_enriching=0"
+                if published else "status IN ('completed','skipped')")
     with _LOCK, closing(_connect()) as conn:
-        if cutoff:
-            row = conn.execute(
-                f"""SELECT {_RUN_COLUMNS}, snapshot FROM search_history
-                   WHERE fingerprint=? AND status IN ('completed','skipped')
-                     AND started_at >= ? ORDER BY id DESC LIMIT 1""",
-                (fingerprint, cutoff),
-            ).fetchone()
-        else:
-            # default: same calendar-day duplicate
-            today_start = datetime.now().strftime("%Y-%m-%dT00:00:00")
-            row = conn.execute(
-                f"""SELECT {_RUN_COLUMNS}, snapshot FROM search_history
-                   WHERE fingerprint=? AND status IN ('completed','skipped')
-                     AND started_at >= ? ORDER BY id DESC LIMIT 1""",
-                (fingerprint, today_start),
-            ).fetchone()
+        row = conn.execute(
+            f"""SELECT {_RUN_COLUMNS}, snapshot FROM search_history
+                WHERE fingerprint=? AND {eligible} AND started_at>=?
+                ORDER BY id DESC LIMIT 1""",
+            (fingerprint, cutoff),
+        ).fetchone()
     if not row:
         return None
     result = dict(row)
@@ -388,27 +382,47 @@ def save_stage_seconds(run_id: int, values: dict) -> None:
         conn.execute("UPDATE search_history SET stage_seconds=? WHERE id=?", (json.dumps(values), run_id))
 
 
-def end_report_enrichment(run_id: int) -> None:
+def end_report_enrichment(run_id: int, *, failed: bool = False, error: str | None = None) -> None:
     with _LOCK, closing(_connect()) as conn, conn:
-        conn.execute("UPDATE search_history SET report_enriching=0 WHERE id=?", (run_id,))
+        if failed:
+            conn.execute("UPDATE search_history SET report_enriching=0, status='failed', summary=? WHERE id=?",
+                         (error or "Could not publish the final report.", run_id))
+        else:
+            conn.execute("UPDATE search_history SET report_enriching=0 WHERE id=?", (run_id,))
+
+
+class PendingDeliveries(ValueError):
+    """Removing this history would cancel email already in the queue."""
+
+
+def _delete_finished_runs(run_id: int | None) -> int:
+    from .delivery import _read_queue
+
+    _read_queue()  # Initialize the queue tables and import pre-upgrade pending email.
+    where = " AND id=?" if run_id is not None else ""
+    params = (run_id,) if run_id is not None else ()
+    with _LOCK, closing(_connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        pending = conn.execute(
+            """SELECT 1 FROM email_delivery_queue q
+               JOIN delivery_receipts r USING (task_id, destination)
+               WHERE r.status IN ('pending','checking','sending')
+               AND q.task_id IN (SELECT id FROM search_history WHERE status!='running'"""
+            + where + ") LIMIT 1", params,
+        ).fetchone()
+        if pending:
+            raise PendingDeliveries("选中的历史包含待发送邮件。投递结束后可删除。")
+        return conn.execute("DELETE FROM search_history WHERE status!='running'" + where, params).rowcount
 
 
 def delete_run(run_id: int) -> bool:
-    """Delete one history record. Returns True if a row was removed."""
-    init_db()
-    with _LOCK, closing(_connect()) as conn:
-        cur = conn.execute("DELETE FROM search_history WHERE id=? AND status!='running'", (run_id,))
-        conn.commit()
-        return cur.rowcount > 0
+    """Delete one history record whose delivery is settled."""
+    return _delete_finished_runs(run_id) > 0
 
 
 def clear_history() -> int:
-    """Delete all history records. Returns number of rows removed."""
-    init_db()
-    with _LOCK, closing(_connect()) as conn:
-        cur = conn.execute("DELETE FROM search_history WHERE status!='running'")
-        conn.commit()
-        return cur.rowcount
+    """Delete finished history once its queued deliveries have settled."""
+    return _delete_finished_runs(None)
 
 
 def count_runs(profile: str | None = None) -> int:
@@ -434,14 +448,15 @@ def render_history_page(limit: int = 200) -> str:
     for r in runs:
         status = r.get("status", "")
         cls = "ok" if status == "completed" else ("warn" if status == "skipped" else "bad")
-        src_summary = ", ".join(f"{k}:{v}" for k, v in sorted(r.get("source_counts", {}).items()))
-        fin = (r.get("finished_at") or "")[:19].replace("T", " ")
+        src_summary = escape(", ".join(f"{k}:{v}" for k, v in sorted(r.get("source_counts", {}).items())))
+        fin = escape((r.get("finished_at") or "")[:19].replace("T", " "))
         report = r.get("report_path", "")
-        link = f"<a href='{report}'>view report</a>" if report else "—"
-        note = f" <span class='note'>({r.get('skipped_reason')})</span>" if r.get("skipped_reason") else ""
+        link = f"<a href='./{quote(report, safe='')}'>view report</a>" if report else "—"
+        reason = escape(r.get("skipped_reason") or "")
+        note = f" <span class='note'>({reason})</span>" if reason else ""
         rows.append(
             f"<tr><td>#{r['id']}</td><td>{fin}</td>"
-            f"<td><span class='{cls}'>{status}</span>{note}</td>"
+            f"<td><span class='{cls}'>{escape(status)}</span>{note}</td>"
             f"<td>{r.get('item_count')}</td>"
             f"<td class='src'>{src_summary}</td><td>{link}</td></tr>"
         )

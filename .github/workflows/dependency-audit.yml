@@ -3,9 +3,9 @@ name: dependency-audit
 on:
   push:
     branches: [main]
-    paths: ['.github/requirements-digest.txt', 'desktop/tauri/package-lock.json', '.github/workflows/dependency-audit.yml']
+    paths: ['.github/requirements-digest.txt', 'desktop/tauri/package-lock.json', 'desktop/tauri/src-tauri/Cargo.lock', 'pyproject.toml', 'Dockerfile', '.github/workflows/dependency-audit.yml']
   pull_request:
-    paths: ['.github/requirements-digest.txt', 'desktop/tauri/package-lock.json', '.github/workflows/dependency-audit.yml']
+    paths: ['.github/requirements-digest.txt', 'desktop/tauri/package-lock.json', 'desktop/tauri/src-tauri/Cargo.lock', 'pyproject.toml', 'Dockerfile', '.github/workflows/dependency-audit.yml']
   schedule:
     - cron: '30 2 * * 1'
   workflow_dispatch:
@@ -16,7 +16,7 @@ permissions:
 jobs:
   audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -33,3 +33,52 @@ jobs:
           node-version: '22'
       - name: Audit npm lockfile
         run: npm --prefix desktop/tauri audit --package-lock-only --audit-level=high
+      - name: Audit Cargo lockfile
+        working-directory: desktop/tauri/src-tauri
+        run: |
+          cargo install --locked cargo-audit --version 0.22.0
+          cargo audit
+
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+        if: matrix.arch == 'arm64'
+        with:
+          platforms: arm64
+      - name: Build the runtime image
+        run: docker build --platform linux/${{ matrix.arch }} --tag neurodaily-audit:local .
+      - name: Verify the image requires authentication
+        env:
+          NEURODAILY_WEB_PASSWORD: isolated-ci-workspace-password
+        run: |
+          docker run --rm --detach --name nd-audit --platform linux/${{ matrix.arch }} \
+            -p 127.0.0.1::8031 -e NEURODAILY_WEB_PASSWORD -e NEURODAILY_DEMO=1 neurodaily-audit:local
+          trap 'docker rm -f nd-audit >/dev/null 2>&1 || true' EXIT
+          endpoint="http://$(docker port nd-audit 8031/tcp)/api/status"
+          for attempt in {1..30}; do
+            code=$(curl --silent --output /dev/null --write-out '%{http_code}' "$endpoint" || true)
+            if [ "$code" = "401" ]; then
+              curl --fail --silent --user "neurodaily:$NEURODAILY_WEB_PASSWORD" "$endpoint" >/dev/null
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs nd-audit
+          exit 1
+      - name: Scan OS and application dependencies in the image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: neurodaily-audit:local
+          scanners: vuln
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+          exit-code: "1"
